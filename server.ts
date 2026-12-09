@@ -7,24 +7,28 @@ import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import {
   AUDIT_REPORT,
-  CATALOG_MOVIES,
-  DASHBOARD_SECTIONS,
   ENDPOINT_PRESETS,
-  LIVE_CHANNELS,
-  SERIES_CATALOG,
   WORKER_CODE_DATA,
-  findAllMediaItems,
+  resolveFallbackStreamUrl,
 } from './server/data.ts';
+import { createAdminRouter } from './server/admin-routes.ts';
+import {
+  getEffectiveAllMediaItems,
+  getEffectiveCatalogMovies,
+  getEffectiveDashboardSections,
+  getEffectiveLiveChannels,
+  getEffectiveSeriesCatalog,
+} from './server/admin-store.ts';
 import type { LiveChannel, MediaItem, SeriesRecord, SeriesSeason } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const UPSTREAM_SOURCE = process.env.UPSTREAM_API_URL?.trim() || 'https://mumowatch.ai.studio';
+const UPSTREAM_SOURCE = process.env.UPSTREAM_API_URL?.trim() || '';
 const UPSTREAM_KEY = process.env.UPSTREAM_API_KEY?.trim() || '';
 const MEDIA_FETCH_UA = 'Mozilla/5.0 (compatible; UGShacksGateway/1.0)';
-const MAX_REGISTRY_SIZE = 5000;
+const MAX_REGISTRY_SIZE = 10000;
 const BAN_DURATION_MS = 15 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 10 * 1000;
 const API_BURST_LIMIT = 45;
@@ -352,12 +356,15 @@ function toPublicChannel(raw: Partial<LiveChannel>, baseUrl: string): LiveChanne
 async function tryUpstreamJson<T>(routePath: string): Promise<T | null> {
   if (!UPSTREAM_SOURCE) return null;
   try {
-    const targetUrl = new URL(routePath, UPSTREAM_SOURCE).toString();
+    const parsed = new URL(routePath, UPSTREAM_SOURCE);
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (UPSTREAM_KEY) {
       headers.Authorization = `Bearer ${UPSTREAM_KEY}`;
+      if (!parsed.searchParams.has('api_key')) {
+        parsed.searchParams.set('api_key', UPSTREAM_KEY);
+      }
     }
-    const res = await fetch(targetUrl, {
+    const res = await fetch(parsed.toString(), {
       headers,
       signal: AbortSignal.timeout(8000),
     });
@@ -371,7 +378,7 @@ async function tryUpstreamJson<T>(routePath: string): Promise<T | null> {
 function findLocalMediaById(rawId: string): MediaItem | undefined {
   const numId = Number(rawId);
   if (!Number.isFinite(numId)) return undefined;
-  return findAllMediaItems().find((item) => item.id === numId);
+  return getEffectiveAllMediaItems().find((item) => item.id === numId);
 }
 
 async function fetchRawMediaById(rawId: string): Promise<MediaItem | undefined> {
@@ -386,22 +393,23 @@ function findLocalSeriesByKey(rawKey: string): SeriesRecord | undefined {
   const key = rawKey.trim().toLowerCase();
   if (!key) return undefined;
 
-  const direct = SERIES_CATALOG.find(
-    (s) =>
-      s.slug.toLowerCase() === key ||
-      s.title.toLowerCase() === key ||
-      s.series_code === key ||
-      s.series_codes.includes(key)
+  const seriesCatalog = getEffectiveSeriesCatalog();
+  const byCode = seriesCatalog.find(
+    (s) => s.series_code.toLowerCase() === key || s.series_codes.includes(key)
   );
-  if (direct) return direct;
+  if (byCode) return byCode;
 
   const numId = Number(key);
   if (Number.isFinite(numId)) {
-    return SERIES_CATALOG.find((s) =>
+    const byEpisodeId = seriesCatalog.find((s) =>
       s.seasons.some((season) => season.episodes.some((ep) => ep.id === numId))
     );
+    if (byEpisodeId) return byEpisodeId;
   }
-  return undefined;
+
+  return seriesCatalog.find(
+    (s) => s.slug.toLowerCase() === key || s.title.toLowerCase() === key
+  );
 }
 
 async function resolveVideoTarget(
@@ -417,7 +425,7 @@ async function resolveVideoTarget(
       registerVideo(id, foundUp.playingurl, foundUp.name);
       return videoRegistry.get(id);
     }
-    const foundLocal = LIVE_CHANNELS.find((c) => c.id === id);
+    const foundLocal = getEffectiveLiveChannels().find((c) => c.id === id);
     if (foundLocal?.playingurl) {
       registerVideo(id, foundLocal.playingurl, foundLocal.name);
       return videoRegistry.get(id);
@@ -425,9 +433,13 @@ async function resolveVideoTarget(
   }
 
   const media = await fetchRawMediaById(id);
-  if (media?.playingurl) {
-    registerVideo(id, media.playingurl, media.title || `video_${id}`);
-    return videoRegistry.get(id);
+  if (media) {
+    const targetStream =
+      media.playingurl || resolveFallbackStreamUrl(media.id, media.category_id);
+    if (targetStream) {
+      registerVideo(id, targetStream, media.title || `video_${id}`);
+      return videoRegistry.get(id);
+    }
   }
 
   return undefined;
@@ -529,7 +541,7 @@ async function resolveImageTarget(kind: string, key: string): Promise<string | u
       registerImage(mapKey, foundUp.thumbnail);
       return foundUp.thumbnail;
     }
-    const foundLocal = LIVE_CHANNELS.find((c) => c.id === key);
+    const foundLocal = getEffectiveLiveChannels().find((c) => c.id === key);
     if (foundLocal?.thumbnail) {
       registerImage(mapKey, foundLocal.thumbnail);
       return foundLocal.thumbnail;
@@ -565,28 +577,65 @@ async function resolveImageTarget(kind: string, key: string): Promise<string | u
 
 async function warmRegistries(): Promise<void> {
   try {
-    const [dash, chans] = await Promise.all([
-      tryUpstreamJson<{ movies?: MediaItem[] }>('/dashboard'),
-      tryUpstreamJson<LiveChannel[]>('/api/channels'),
-    ]);
-    dash?.movies?.forEach((m) => {
+    for (const m of getEffectiveAllMediaItems()) {
       const idStr = String(m.id);
-      if (m.playingurl) registerVideo(idStr, m.playingurl, m.title);
+      const streamTarget = m.playingurl || resolveFallbackStreamUrl(m.id, m.category_id);
+      if (streamTarget) registerVideo(idStr, streamTarget, m.title);
       if (m.image) registerImage(`m:${idStr}`, m.image);
-      if (m.backdrop) registerImage(`b:${idStr}`, m.backdrop);
+      if (m.backdrop || m.image) registerImage(`b:${idStr}`, m.backdrop || m.image);
       if (m.series_code) {
         setBoundedMap(seriesCodeIndex, String(m.series_code).trim().toLowerCase(), idStr);
         if (m.image) registerImage(`s:${String(m.series_code).trim()}`, m.image);
       }
-    });
-    chans?.forEach((c) => {
+    }
+    for (const c of getEffectiveLiveChannels()) {
       if (c.playingurl) registerVideo(c.id, c.playingurl, c.name);
       if (c.thumbnail) registerImage(`c:${c.id}`, c.thumbnail);
-    });
+    }
+
+    if (UPSTREAM_SOURCE) {
+      const [dash, chans] = await Promise.all([
+        tryUpstreamJson<{ movies?: MediaItem[] }>('/dashboard'),
+        tryUpstreamJson<LiveChannel[]>('/api/channels'),
+      ]);
+      dash?.movies?.forEach((m) => {
+        const idStr = String(m.id);
+        if (m.playingurl) registerVideo(idStr, m.playingurl, m.title);
+        if (m.image) registerImage(`m:${idStr}`, m.image);
+        if (m.backdrop) registerImage(`b:${idStr}`, m.backdrop);
+        if (m.series_code) {
+          setBoundedMap(seriesCodeIndex, String(m.series_code).trim().toLowerCase(), idStr);
+          if (m.image) registerImage(`s:${String(m.series_code).trim()}`, m.image);
+        }
+      });
+      chans?.forEach((c) => {
+        if (c.playingurl) registerVideo(c.id, c.playingurl, c.name);
+        if (c.thumbnail) registerImage(`c:${c.id}`, c.thumbnail);
+      });
+    }
     lastWarmAt = Date.now();
   } catch {
     // Non-fatal background warm-up
   }
+}
+
+function handleCatalogMutated(removedIds?: number[], removedChannelIds?: string[]): void {
+  if (Array.isArray(removedIds)) {
+    for (const id of removedIds) {
+      const idStr = String(id);
+      videoRegistry.delete(idStr);
+      imageRegistry.delete(`m:${idStr}`);
+      imageRegistry.delete(`b:${idStr}`);
+    }
+  }
+  if (Array.isArray(removedChannelIds)) {
+    for (const chId of removedChannelIds) {
+      videoRegistry.delete(chId);
+      imageRegistry.delete(`c:${chId}`);
+    }
+  }
+  lastWarmAt = 0;
+  void warmRegistries();
 }
 
 async function ensureRegistriesWarmed(): Promise<void> {
@@ -607,17 +656,22 @@ async function createApp() {
   app.disable('x-powered-by');
 
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Range, If-Range, Content-Type, Accept, Authorization, Origin'
-    );
-    res.setHeader(
-      'Access-Control-Expose-Headers',
-      'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, Content-Type'
-    );
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    const isAdminRoute = req.path.startsWith('/api/admin');
+
+    if (!isAdminRoute) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Range, If-Range, Content-Type, Accept, Authorization, Origin'
+      );
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, Content-Disposition, Content-Type'
+      );
+    }
+
+    res.setHeader('Cross-Origin-Resource-Policy', isAdminRoute ? 'same-origin' : 'cross-origin');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
@@ -631,18 +685,28 @@ async function createApp() {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
 
-    if (req.method === 'OPTIONS') {
-      res.status(204).end();
-      return;
-    }
+    if (!isAdminRoute) {
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
 
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.status(405).json({ error: 'Method Not Allowed' });
-      return;
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.status(405).json({ error: 'Method Not Allowed' });
+        return;
+      }
     }
 
     next();
   });
+
+  app.use(
+    '/api/admin',
+    createAdminRouter({
+      getPublicOrigin,
+      onCatalogMutated: handleCatalogMutated,
+    })
+  );
 
   app.get('/robots.txt', (_req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -720,6 +784,7 @@ async function createApp() {
     const isFrontendHtmlOrBundle =
       reqPath === '/' ||
       reqPath === '/index.html' ||
+      reqPath === '/add-shacks' ||
       reqPath.startsWith('/src/') ||
       reqPath.startsWith('/assets/') ||
       reqPath.startsWith('/@vite/');
@@ -765,7 +830,10 @@ async function createApp() {
     }
 
     // Apply Content-Security-Policy on frontend document responses
-    if (isFrontendHtmlOrBundle && (reqPath === '/' || reqPath === '/index.html')) {
+    if (
+      isFrontendHtmlOrBundle &&
+      (reqPath === '/' || reqPath === '/index.html' || reqPath === '/add-shacks')
+    ) {
       const scriptPolicy =
         process.env.NODE_ENV !== 'production'
           ? "'self' 'unsafe-inline' 'unsafe-eval'"
@@ -804,10 +872,6 @@ async function createApp() {
     });
   });
 
-  const isHiddenFromDashboard = (m: Partial<MediaItem>): boolean =>
-    Number(m.id) === 67861 ||
-    /rachael\s*magoola|rachel\s*magoola/i.test(`${m.title || ''} ${m.description || ''}`);
-
   app.get('/dashboard', async (req: Request, res: Response) => {
     const baseUrl = getPublicOrigin(req);
     const upstream = await tryUpstreamJson<{
@@ -817,13 +881,11 @@ async function createApp() {
     }>('/dashboard');
 
     if (upstream && Array.isArray(upstream.movies)) {
-      const sections = (upstream.sections || DASHBOARD_SECTIONS).map((sec) => ({
+      const sections = (upstream.sections || getEffectiveDashboardSections()).map((sec) => ({
         ...sec,
         category: sanitizeText(sec.category, sec.category),
       }));
-      const movies = upstream.movies
-        .map((m) => toPublicMediaItem(m, baseUrl))
-        .filter((m) => !isHiddenFromDashboard(m));
+      const movies = upstream.movies.map((m) => toPublicMediaItem(m, baseUrl));
       res.json({
         sections,
         unique_movies: movies.length,
@@ -832,13 +894,11 @@ async function createApp() {
       return;
     }
 
-    const fallbackMovies = CATALOG_MOVIES.map((m) => toPublicMediaItem(m, baseUrl)).filter(
-      (m) => !isHiddenFromDashboard(m)
-    );
+    const catalogMovies = getEffectiveCatalogMovies().map((m) => toPublicMediaItem(m, baseUrl));
     res.json({
-      sections: DASHBOARD_SECTIONS,
-      unique_movies: fallbackMovies.length,
-      movies: fallbackMovies,
+      sections: getEffectiveDashboardSections(),
+      unique_movies: catalogMovies.length,
+      movies: catalogMovies,
     });
   });
 
@@ -882,7 +942,10 @@ async function createApp() {
     }
 
     const q = query.toLowerCase();
-    const matchedMovies = CATALOG_MOVIES.filter((item) => {
+    const effectiveMovies = getEffectiveCatalogMovies();
+    const effectiveSeries = getEffectiveSeriesCatalog();
+
+    const matchedMovies = effectiveMovies.filter((item) => {
       if (typeFilter === 'movie' && item.is_series) return false;
       if (typeFilter === 'serie' && !item.is_series) return false;
       if (!q) return true;
@@ -897,7 +960,7 @@ async function createApp() {
       .filter((item) => !item.is_series)
       .map((m) => toPublicMediaItem(m, baseUrl));
 
-    const matchedSeries = SERIES_CATALOG.filter((series) => {
+    const matchedSeries = effectiveSeries.filter((series) => {
       if (typeFilter === 'movie') return false;
       if (!q) return true;
       const seriesHit =
@@ -918,6 +981,11 @@ async function createApp() {
       return seriesHit || epHit;
     }).map((s) => toPublicSeries(s, baseUrl));
 
+    const items = [
+      ...matchedMovies,
+      ...matchedSeries.flatMap((s) => s.episodes || []),
+    ];
+
     const total =
       matchedMovies.length + matchedSeries.reduce((acc, s) => acc + s.episode_count, 0);
 
@@ -925,6 +993,7 @@ async function createApp() {
       query,
       type_filter: typeFilter,
       total,
+      items,
       movies: matchedMovies,
       series: matchedSeries,
     });
@@ -1444,7 +1513,7 @@ async function createApp() {
       res.json(upstream.map((ch) => toPublicChannel(ch, baseUrl)));
       return;
     }
-    res.json(LIVE_CHANNELS.map((ch) => toPublicChannel(ch, baseUrl)));
+    res.json(getEffectiveLiveChannels().map((ch) => toPublicChannel(ch, baseUrl)));
   });
 
   app.get('/api/presets', (req: Request, res: Response) => {
@@ -1452,10 +1521,10 @@ async function createApp() {
     const localizedPresets = ENDPOINT_PRESETS.map((preset) => {
       const sampleId =
         preset.id === 'direct-movie-query'
-          ? '67861'
+          ? '67906'
           : preset.id === 'series-resolver'
-            ? '39409'
-            : '57865';
+            ? '68025'
+            : '68033';
 
       return {
         ...preset,
@@ -1470,35 +1539,36 @@ async function createApp() {
             preset.id === 'preview-enrich'
               ? {
                   preview: {
-                    id: 57865,
-                    title: 'Neon Hunter: Cyber Protocol',
-                    image: 'https://apposters.b-cdn.net/laba/yo/naki/8bQz2758.jpg',
-                    playingUrl: `${baseUrl}/stream/57865`,
-                    nxt_playing_url: `${baseUrl}/stream/57865`,
-                    streamUrl: `${baseUrl}/stream/57865`,
-                    quality: '4K HDR',
-                    duration: '01h 39m',
+                    id: 68033,
+                    title: 'Psychokinesis',
+                    image: 'https://apposters.b-cdn.net/laba/yo/naki/rR1v2217.jpg',
+                    playingUrl: `${baseUrl}/stream/68033`,
+                    nxt_playing_url: `${baseUrl}/stream/68033`,
+                    streamUrl: `${baseUrl}/stream/68033`,
+                    quality: '1080p HD',
+                    duration: '01h 41m',
+                    vj: 'Vj Soul',
                   },
                 }
               : preset.id === 'direct-movie-query'
                 ? {
-                    id: 67861,
-                    title: 'Kampala Echoes: The Mesach Story',
+                    id: 67906,
+                    title: 'Just Say It: Merry Hearts Tumbeetu',
                     vj: 'VJ Junior',
-                    size: '1.84 GB',
-                    duration: '01h 24m',
-                    image: 'https://apposters.b-cdn.net/laba/yo/naki/g9nG1626.jpg',
-                    playingurl: `${baseUrl}/stream/67861`,
-                    streamurl: `${baseUrl}/stream/67861`,
+                    size: '893.34 MB',
+                    duration: '01h 28m',
+                    image: 'https://apposters.b-cdn.net/laba/yo/naki/ZOZC7894.jpg',
+                    playingurl: `${baseUrl}/stream/67906`,
+                    streamurl: `${baseUrl}/stream/67906`,
                   }
                 : preset.id === 'series-resolver'
                   ? {
-                      title: 'Silo',
-                      slug: 'silo',
-                      series_code: '91002',
-                      season_count: 3,
-                      episode_count: 30,
-                      image: 'https://apposters.b-cdn.net/laba/yo/naki/EiU52ws1PI3828.jpg',
+                      title: 'Butterfly',
+                      slug: 'butterfly',
+                      series_code: '12639',
+                      season_count: 1,
+                      episode_count: 1,
+                      image: 'https://apposters.b-cdn.net/laba/yo/naki/Z8og3773.jpg',
                       sampleStream: `${baseUrl}/stream/${sampleId}`,
                     }
                   : '',

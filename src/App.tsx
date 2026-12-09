@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AdminPanelView } from './components/AdminPanelView';
 import { AuditView } from './components/AuditView';
 import { CatalogView } from './components/CatalogView';
 import { ChannelsView } from './components/ChannelsView';
@@ -26,6 +27,9 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
 ];
 
 export default function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
+    () => window.location.pathname.replace(/\/+$/, '') === '/add-shacks'
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>('catalog');
 
   const [movies, setMovies] = useState<MediaItem[]>([]);
@@ -55,7 +59,7 @@ export default function App() {
 
   const [playingItem, setPlayingItem] = useState<MediaItem | null>(null);
 
-  const [testPath, setTestPath] = useState('/search?q=silo');
+  const [testPath, setTestPath] = useState('/search?q=butterfly');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<LiveTestResponse | null>(null);
 
@@ -169,6 +173,14 @@ export default function App() {
     } catch (err) {
       console.error('Audit fetch failed', err);
     }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setIsAdminRoute(window.location.pathname.replace(/\/+$/, '') === '/add-shacks');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   useEffect(() => {
@@ -401,6 +413,31 @@ export default function App() {
     }
   };
 
+  const handleExitAdmin = useCallback(() => {
+    window.history.pushState({}, '', '/');
+    setIsAdminRoute(false);
+    fetchDashboard();
+    fetchChannels();
+  }, [fetchDashboard, fetchChannels]);
+
+  if (isAdminRoute) {
+    return (
+      <>
+        <AdminPanelView
+          onExitAdmin={handleExitAdmin}
+          onCatalogUpdated={() => {
+            fetchDashboard();
+            fetchChannels();
+          }}
+          onPreviewMedia={handlePlayItem}
+        />
+        {playingItem && (
+          <VideoModal item={playingItem} onClose={() => setPlayingItem(null)} />
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col selection:bg-rose-500/30 selection:text-rose-200">
       <header className="sticky top-0 z-40 bg-slate-950/90 backdrop-blur-xl border-b border-slate-800 px-4 lg:px-8 py-3.5">
@@ -541,15 +578,15 @@ export default function App() {
               GET /dashboard
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/search?q=silo" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
+            <a href="/search?q=butterfly" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               GET /search?q=
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/movie/67861" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
+            <a href="/movie/68033" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               GET /movie/:id
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/series/39409" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
+            <a href="/series/68025" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               GET /series/:id
             </a>
             <span aria-hidden="true">·</span>

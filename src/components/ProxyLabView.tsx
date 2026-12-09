@@ -18,11 +18,11 @@ type CodeLang = 'curl' | 'fetch' | 'react' | 'html' | 'python';
 
 const SAMPLE_ENDPOINTS = [
   { label: 'Catalog Feed', path: '/dashboard' },
-  { label: 'Search Silo', path: '/search?q=silo' },
-  { label: 'Movie JSON', path: '/movie/67891' },
-  { label: 'Series Graph', path: '/series/39409' },
+  { label: 'Search Butterfly', path: '/search?q=butterfly' },
+  { label: 'Movie JSON', path: '/movie/68033' },
+  { label: 'Series Graph', path: '/series/68025' },
   { label: 'Live Channels', path: '/api/channels' },
-  { label: 'Preview Enrich', path: '/api/preview/v2/67891' },
+  { label: 'Preview Enrich', path: '/api/preview/v2/68033' },
 ];
 
 const CODE_TABS: Array<{ id: CodeLang; label: string }> = [
@@ -88,8 +88,8 @@ export function ProxyLabView({
 
   const sampleCode = useMemo(() => {
     const targetUrl = activeFullUrl;
-    const streamSampleUrl = `${origin}/stream/67891`;
-    const movieSampleUrl = `${origin}/movie/67891`;
+    const streamSampleUrl = `${origin}/stream/68033`;
+    const movieSampleUrl = `${origin}/movie/68033`;
 
     switch (codeLang) {
       case 'curl':
@@ -120,7 +120,7 @@ const movie = await movieRes.json();
       case 'react':
         return `import { useEffect, useState } from "react";
 
-export function MovieCard({ id = 67891 }: { id?: number }) {
+export function MovieCard({ id = 68033 }: { id?: number }) {
   const [movie, setMovie] = useState<any>(null);
 
   useEffect(() => {
@@ -224,7 +224,7 @@ print(data)`;
                 if (e.key === 'Enter') onRunTest(testPath);
               }}
               className="w-full bg-transparent focus:outline-none text-slate-100 font-mono min-w-0"
-              placeholder="/search?q=silo or /movie/67891 or /dashboard"
+              placeholder="/search?q=butterfly or /movie/68033 or /dashboard"
             />
             <button
               type="button"

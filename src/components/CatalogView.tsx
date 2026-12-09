@@ -38,7 +38,7 @@ interface CatalogViewProps {
   onPlayItem: (item: MediaItem) => void;
 }
 
-const QUICK_QUERIES = ['silo', 'action', 'demon', 'mesach', 'prison'];
+const QUICK_QUERIES = ['butterfly', 'action', 'adventure', 'crime', 'alien', 'magic', 'king', 'romance', 'horror', 'mafia'];
 
 export function CatalogView({
   movies,
@@ -63,13 +63,7 @@ export function CatalogView({
 
   const sourceList = useMemo(() => {
     if (searchResults !== null) return searchResults;
-    return movies.filter(
-      (item) =>
-        item.id !== 67861 &&
-        !/rachael\s*magoola|rachel\s*magoola|just say it:\s*rachael/i.test(
-          `${item.title || ''} ${item.description || ''}`
-        )
-    );
+    return movies;
   }, [movies, searchResults]);
 
   const categories = useMemo(() => {
@@ -356,7 +350,7 @@ export function CatalogView({
               <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
               <input
                 type="text"
-                placeholder="Search UG SHACKS API (/search?q=silo, action, demon, kampala)..."
+                placeholder="Search UG SHACKS API (/search?q=butterfly, ghost train, trinity, vj soul)..."
                 value={searchQuery}
                 onChange={(e) => {
                   setSelectedCategory('All');
@@ -396,7 +390,7 @@ export function CatalogView({
               <span>Category:</span>
             </div>
 
-            {categories.slice(0, 5).map((cat) => (
+            {categories.slice(0, 8).map((cat) => (
               <button
                 key={cat}
                 type="button"
