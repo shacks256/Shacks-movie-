@@ -1,0 +1,16 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# The admin panel is a client-side route of the React app.
+[[redirects]]
+  from = "/add-shacks"
+  to = "/index.html"
+  status = 200
+
+# Local development with `netlify dev`: Vite serves the frontend and Netlify
+# runs netlify/server/index.ts for the API.
+[dev]
+  framework = "#custom"
+  command = "npx vite --port 5173 --strictPort"
+  targetPort = 5173

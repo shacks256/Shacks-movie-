@@ -13,6 +13,8 @@ import type {
   WorkerCodePayload,
 } from '../src/types.ts';
 import { EXTRA_CATALOG_TUPLES } from './extra-catalog.ts';
+// Bundled with the server so it is available on Netlify without runtime file reads.
+import namzCatalogJson from './namz-catalog.json' with { type: 'json' };
 
 const __dataFilename = fileURLToPath(import.meta.url);
 const __dataDirname = path.dirname(__dataFilename);
@@ -2995,10 +2997,9 @@ function expandPosterRef(ref?: string): string {
 }
 
 function loadNamzCatalogItems(): MediaItem[] {
-  const jsonPath = path.resolve(__dataDirname, 'namz-catalog.json');
-  if (!fs.existsSync(jsonPath)) return [];
   try {
-    const raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as NamzCompactTuple[];
+    const raw = namzCatalogJson as unknown as NamzCompactTuple[];
+    if (!Array.isArray(raw)) return [];
     return raw.map(
       ([
         rawId,

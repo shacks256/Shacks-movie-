@@ -166,7 +166,22 @@ function hashKey(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
 }
 
+let platformOriginResolver: (() => string | undefined) | null = null;
+
+/** Lets the hosting platform (Netlify) supply the visitor-facing origin for each request. */
+export function setPlatformOriginResolver(resolver: () => string | undefined): void {
+  platformOriginResolver = resolver;
+}
+
 function getPublicOrigin(req: Request): string {
+  if (platformOriginResolver) {
+    try {
+      const origin = platformOriginResolver();
+      if (origin) return origin;
+    } catch {
+      // Fall back to request headers below
+    }
+  }
   const fwdProto = (req.headers['x-forwarded-proto'] as string | undefined)
     ?.split(',')[0]
     ?.trim();
@@ -644,7 +659,13 @@ async function ensureRegistriesWarmed(): Promise<void> {
   await warmPromise;
 }
 
-async function createApp() {
+export type ServerMode = 'dev' | 'production' | 'netlify';
+
+function detectMode(): ServerMode {
+  return process.env.NODE_ENV === 'production' ? 'production' : 'dev';
+}
+
+export async function createApp(mode: ServerMode = detectMode()) {
   const app = express();
   app.set('trust proxy', true);
   app.disable('x-powered-by');
@@ -837,7 +858,7 @@ async function createApp() {
       (reqPath === '/' || reqPath === '/index.html' || reqPath === '/add-shacks')
     ) {
       const scriptPolicy =
-        process.env.NODE_ENV !== 'production'
+        mode === 'dev'
           ? "'self' 'unsafe-inline' 'unsafe-eval'"
           : "'self' 'unsafe-inline'";
       res.setHeader(
@@ -1764,7 +1785,13 @@ async function createApp() {
     res.json(toPublicMediaItem(raw, baseUrl));
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (mode === 'netlify') {
+    // On Netlify the built frontend in dist/ is served by the CDN before requests
+    // reach this server, so anything that gets here unmatched is a real 404.
+    app.use((_req: Request, res: Response) => {
+      res.status(404).json({ error: 'Not Found' });
+    });
+  } else if (mode === 'dev') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1784,13 +1811,21 @@ async function createApp() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`UG SHACKS Movie API server listening on http://0.0.0.0:${PORT}`);
-    warmRegistries();
+  return new Promise<void>((resolve) => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`UG SHACKS Movie API server listening on http://0.0.0.0:${PORT}`);
+      void warmRegistries().catch((err) => console.error('Registry warm-up failed:', err));
+      resolve();
+    });
   });
 }
 
-createApp().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+// Start automatically only when this file is run directly (`npm run dev` / `npm start`).
+// On Netlify, netlify/server/index.ts imports createApp() and starts it instead.
+const isDirectRun = path.resolve(process.argv[1] ?? '') === __filename;
+if (isDirectRun) {
+  createApp().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
