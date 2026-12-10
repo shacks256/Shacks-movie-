@@ -54,7 +54,7 @@ interface AdminOverviewData {
   };
   categories: Array<{ name: string; count: number }>;
   vjs: Array<{ name: string; count: number }>;
-  deletedMovies: Array<{ id: number; title: string; vj: string; category_name: string }>;
+  deletedMovies: Array<{ id: string; title: string; vj: string; category_name: string }>;
   activityLog: Array<{ id: string; action: string; target: string; at: string }>;
   authMode: 'env' | 'store' | 'setup';
   passwordUpdatedAt: string | null;
@@ -65,7 +65,7 @@ interface AdminMovieRow extends MediaItem {
 }
 
 interface ScrapedCandidate {
-  id: number;
+  id: string;
   title: string;
   vj: string;
   category_id: string;
@@ -409,7 +409,7 @@ export function AdminPanelView({
       const res = await adminFetch('/movies', {
         method: 'POST',
         body: JSON.stringify({
-          ...(newId.trim() ? { id: Number(newId.trim()) } : {}),
+          ...(newId.trim() ? { id: newId.trim() } : {}),
           title: newTitle.trim(),
           vj: newVj.trim() || 'VJ Junior',
           category_name: newCategory.trim() || (newIsSeries ? 'TV Series' : 'Movies'),
@@ -510,7 +510,7 @@ export function AdminPanelView({
     void loadOverview();
   };
 
-  const handleRestoreMovie = async (id: number, title: string) => {
+  const handleRestoreMovie = async (id: string, title: string) => {
     const res = await adminFetch(`/movies/${id}/restore`, { method: 'POST' });
     if (!res.ok) {
       showToast('err', 'Failed to restore item.');
@@ -1428,13 +1428,13 @@ export function AdminPanelView({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Numeric ID (optional)
+                        Custom sha- ID (optional)
                       </label>
                       <input
-                        type="number"
+                        type="text"
                         value={newId}
                         onChange={(e) => setNewId(e.target.value)}
-                        placeholder="Auto"
+                        placeholder="Auto (sha-...)"
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-rose-500"
                       />
                     </div>

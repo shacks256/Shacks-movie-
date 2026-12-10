@@ -20,7 +20,9 @@ import {
   verifyPasswordHash,
   writeAdminStore,
 } from './admin-store.ts';
-import { LIVE_CHANNELS } from './data.ts';
+import { LIVE_CHANNELS, resolveShaIdOrLegacy } from './data.ts';
+
+const SAFE_ADMIN_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 
 const RUNTIME_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
@@ -127,7 +129,7 @@ function recordLoginFailure(ip: string): void {
 
 export interface AdminRouterCallbacks {
   getPublicOrigin: (req: Request) => string;
-  onCatalogMutated: (removedIds?: number[], removedChannelIds?: string[]) => void;
+  onCatalogMutated: (removedIds?: string[], removedChannelIds?: string[]) => void;
 }
 
 export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRouterCallbacks): Router {
@@ -425,7 +427,7 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
 
     let store = readAdminStore();
     const existingAll = getEffectiveCatalogMovies();
-    const existingIds = new Set<number>(existingAll.map((m) => m.id));
+    const existingIds = new Set<string>(existingAll.map((m) => m.id));
     const existingTitleVj = new Set<string>(
       existingAll.map((m) => `${m.title.trim().toLowerCase()}|${m.vj.trim().toLowerCase()}`)
     );
@@ -447,9 +449,10 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
         continue;
       }
 
-      const explicitId = Number(raw.id);
-      if (Number.isFinite(explicitId) && explicitId > 0 && existingIds.has(explicitId)) {
-        skipped.push({ title: String(raw.title), reason: `ID ${explicitId} already exists` });
+      const explicitIdRaw = String(raw.id || '').trim();
+      const explicitCanonical = explicitIdRaw ? resolveShaIdOrLegacy(explicitIdRaw) : '';
+      if (explicitCanonical && existingIds.has(explicitCanonical)) {
+        skipped.push({ title: String(raw.title), reason: `ID ${explicitCanonical} already exists` });
         continue;
       }
 
@@ -479,7 +482,7 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
         store,
         added.length === 1 ? 'ADD_MOVIE' : 'BULK_IMPORT',
         added.length === 1
-          ? `${added[0].title} (#${added[0].id})`
+          ? `${added[0].title} (${added[0].id})`
           : `Imported ${added.length} titles`
       );
       writeAdminStore(store);
@@ -496,11 +499,12 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
   });
 
   router.patch('/movies/:id', requireAdmin, (req: Request, res: Response) => {
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id) || id <= 0) {
+    const rawParamId = String(req.params.id || '').trim();
+    if (!SAFE_ADMIN_ID_REGEX.test(rawParamId)) {
       res.status(400).json({ error: 'Invalid movie ID' });
       return;
     }
+    const id = resolveShaIdOrLegacy(rawParamId);
 
     const exists = getEffectiveAllMediaItems().find((m) => m.id === id);
     if (!exists) {
@@ -590,17 +594,18 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
   });
 
   router.delete('/movies/:id', requireAdmin, (req: Request, res: Response) => {
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id) || id <= 0) {
+    const rawParamId = String(req.params.id || '').trim();
+    if (!SAFE_ADMIN_ID_REGEX.test(rawParamId)) {
       res.status(400).json({ error: 'Invalid movie ID' });
       return;
     }
+    const id = resolveShaIdOrLegacy(rawParamId);
 
     let store = readAdminStore();
     const wasCustom = store.addedMovies.some((m) => m.id === id);
     const targetItem = getEffectiveAllMediaItems().find((m) => m.id === id);
     const nextUpdated = { ...store.updatedMovies };
-    delete nextUpdated[String(id)];
+    delete nextUpdated[id];
 
     if (wasCustom) {
       store = {
@@ -623,7 +628,7 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
     store = recordAdminActivity(
       store,
       'DELETE_MOVIE',
-      `${targetItem?.title || 'Media'} (#${id})`
+      `${targetItem?.title || 'Media'} (${id})`
     );
     writeAdminStore(store);
     onCatalogMutated([id]);
@@ -632,11 +637,12 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
   });
 
   router.post('/movies/:id/restore', requireAdmin, (req: Request, res: Response) => {
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id) || id <= 0) {
+    const rawParamId = String(req.params.id || '').trim();
+    if (!SAFE_ADMIN_ID_REGEX.test(rawParamId)) {
       res.status(400).json({ error: 'Invalid movie ID' });
       return;
     }
+    const id = resolveShaIdOrLegacy(rawParamId);
 
     let store = readAdminStore();
     if (!store.deletedMovieIds.includes(id)) {
@@ -648,7 +654,7 @@ export function createAdminRouter({ getPublicOrigin, onCatalogMutated }: AdminRo
       ...store,
       deletedMovieIds: store.deletedMovieIds.filter((d) => d !== id),
     };
-    store = recordAdminActivity(store, 'RESTORE_MOVIE', `Restored media #${id}`);
+    store = recordAdminActivity(store, 'RESTORE_MOVIE', `Restored media ${id}`);
     writeAdminStore(store);
     onCatalogMutated();
 

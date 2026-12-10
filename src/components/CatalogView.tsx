@@ -21,6 +21,7 @@ import type { MediaItem } from '../types';
 
 interface CatalogViewProps {
   movies: MediaItem[];
+  totalCatalog?: number;
   searchResults: MediaItem[] | null;
   searchQuery: string;
   onSearchQueryChange: (val: string) => void;
@@ -38,10 +39,11 @@ interface CatalogViewProps {
   onPlayItem: (item: MediaItem) => void;
 }
 
-const QUICK_QUERIES = ['butterfly', 'action', 'adventure', 'crime', 'alien', 'magic', 'king', 'romance', 'horror', 'mafia'];
+const QUICK_QUERIES = ['sacrifice', 'butterfly', 'action', 'adventure', 'crime', 'alien', 'magic', 'king', 'romance', 'horror'];
 
 export function CatalogView({
   movies,
+  totalCatalog,
   searchResults,
   searchQuery,
   onSearchQueryChange,
@@ -60,6 +62,7 @@ export function CatalogView({
 }: CatalogViewProps) {
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedVj, setSelectedVj] = useState('All');
+  const [visibleLimit, setVisibleLimit] = useState(48);
 
   const sourceList = useMemo(() => {
     if (searchResults !== null) return searchResults;
@@ -110,7 +113,7 @@ export function CatalogView({
     if (searchQuery.trim() || filteredItems.length === 0) return [];
 
     const hasRealTitle = (item: MediaItem) =>
-      Boolean(item.title && !/^Media #\d+$/i.test(item.title.trim()));
+      Boolean(item.title && !/^Media #(?:sha-)?\d+$/i.test(item.title.trim()));
 
     const isActionItem = (item: MediaItem) =>
       /action/i.test(item.category_name || '') ||
@@ -130,11 +133,11 @@ export function CatalogView({
       const fallbackLatest = latestPool.length > 0 ? latestPool : sourcePool;
 
       const combined: Array<{ item: MediaItem; trackLabel: 'Action' | 'Latest' }> = [];
-      const seen = new Set<number>();
+      const seen = new Set<string>();
 
       const pushUnique = (item: MediaItem | undefined, trackLabel: 'Action' | 'Latest') => {
-        if (!item || seen.has(item.id)) return;
-        seen.add(item.id);
+        if (!item || seen.has(String(item.id))) return;
+        seen.add(String(item.id));
         combined.push({ item, trackLabel });
       };
 
@@ -163,7 +166,8 @@ export function CatalogView({
 
   useEffect(() => {
     setSlideIndex(0);
-  }, [selectedCategory, selectedVj]);
+    setVisibleLimit(48);
+  }, [selectedCategory, selectedVj, searchQuery]);
 
   useEffect(() => {
     if (featuredSlides.length <= 1 || isSliderPaused) return;
@@ -263,13 +267,13 @@ export function CatalogView({
                 </a>
 
                 <a
-                  href={`/movie/${featured.id}/play`}
-                  target="_blank"
-                  rel="noreferrer"
+                  href={featured.downloadurl || `/download/${featured.id}`}
+                  download
+                  title="Download MP4 directly to your device"
                   className="flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-200 border border-slate-700 font-medium text-sm transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="w-4 h-4 text-cyan-400" />
-                  <span>Direct Stream</span>
+                  <span>Download MP4</span>
                 </a>
               </div>
             </div>
@@ -538,7 +542,9 @@ export function CatalogView({
               {searchQuery.trim() ? `Search Results for "${searchQuery}"` : 'Catalog Feed'}
             </h2>
             <span className="text-xs text-slate-400 font-mono tabular-nums">
-              ({filteredItems.length} items)
+              {searchQuery.trim()
+                ? `(${filteredItems.length} matches)`
+                : `(${(totalCatalog || filteredItems.length).toLocaleString()} total in catalog)`}
             </span>
           </div>
 
@@ -601,26 +607,35 @@ export function CatalogView({
             </button>
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-5">
-            {filteredItems.map((item) => (
+            {filteredItems.slice(0, visibleLimit).map((item) => (
               <article
                 key={`${item.id}-${item.series_code || ''}`}
                 className="group bg-slate-900 rounded-2xl overflow-hidden border border-slate-800 hover:border-rose-500/50 transition-colors flex flex-col"
               >
-                <div className="relative aspect-[16/10] overflow-hidden bg-slate-950">
-                  <img
-                    src={item.image}
-                    alt={item.title}
-                    referrerPolicy="no-referrer"
-                    loading="lazy"
-                    onError={(e) => {
-                      e.currentTarget.style.opacity = '0';
-                    }}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/30 to-transparent" />
+                <div className="relative aspect-[16/10] overflow-hidden bg-slate-950 flex items-center justify-center">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-slate-700 p-4 text-center">
+                    <Film className="w-8 h-8" />
+                    <span className="text-[11px] font-mono text-slate-500 line-clamp-1">
+                      {item.title}
+                    </span>
+                  </div>
+                  {item.image && (
+                    <img
+                      src={item.image}
+                      alt={item.title}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
+                      className="relative z-10 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                  )}
+                  <div className="absolute inset-0 z-20 bg-gradient-to-t from-slate-950 via-slate-950/30 to-transparent pointer-events-none" />
 
-                  <div className="absolute bottom-2.5 left-3 right-3 flex items-center justify-between gap-2 text-[11px] text-slate-200 tabular-nums">
+                  <div className="absolute bottom-2.5 left-3 right-3 z-30 flex items-center justify-between gap-2 text-[11px] text-slate-200 tabular-nums">
                     <span className="font-semibold text-rose-400 truncate">
                       {item.vj || 'VJ Junior'} · {item.is_series || item.type === 'SERIES' ? 'SERIES' : 'MOVIE'}
                     </span>
@@ -634,7 +649,7 @@ export function CatalogView({
                     type="button"
                     aria-label={`Play ${item.title}`}
                     onClick={() => onPlayItem(item)}
-                    className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/45"
+                    className="absolute inset-0 z-30 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/45"
                   >
                     <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
                       <Play className="w-5 h-5 fill-white ml-0.5" />
@@ -681,10 +696,9 @@ export function CatalogView({
                     )}
 
                     <a
-                      href={`/movie/${item.id}/play`}
-                      title="Direct stream"
-                      target="_blank"
-                      rel="noreferrer"
+                      href={item.downloadurl || `/download/${item.id}`}
+                      download
+                      title="Download MP4 directly to device"
                       className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -704,6 +718,18 @@ export function CatalogView({
               </article>
             ))}
           </div>
+          {filteredItems.length > visibleLimit && (
+            <div className="mt-6 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((prev) => prev + 48)}
+                className="px-6 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors tabular-nums"
+              >
+                Load More Titles ({filteredItems.length - visibleLimit} remaining in feed)
+              </button>
+            </div>
+          )}
+          </>
         )}
       </section>
     </div>

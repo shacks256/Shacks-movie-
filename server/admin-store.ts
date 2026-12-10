@@ -5,10 +5,14 @@ import { fileURLToPath } from 'url';
 import type { DashboardSection, LiveChannel, MediaItem, SeriesRecord, SeriesSeason } from '../src/types.ts';
 import {
   CATALOG_MOVIES,
+  CATALOG_SHA_IDS,
   DASHBOARD_SECTIONS,
+  LEGACY_SERIES_TO_SHA,
   LIVE_CHANNELS,
   SERIES_CATALOG,
+  generateUniqueShaId,
   resolveFallbackStreamUrl,
+  resolveShaIdOrLegacy,
 } from './data.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -27,7 +31,7 @@ export interface AdminStoreData {
   passwordUpdatedAt: string | null;
   addedMovies: MediaItem[];
   updatedMovies: Record<string, Partial<MediaItem>>;
-  deletedMovieIds: number[];
+  deletedMovieIds: string[];
   addedChannels: LiveChannel[];
   updatedChannels: Record<string, Partial<LiveChannel>>;
   deletedChannelIds: string[];
@@ -47,17 +51,65 @@ const DEFAULT_STORE: AdminStoreData = {
 };
 
 let memoryCache: AdminStoreData | null = null;
+let cachedEffectiveMovies: MediaItem[] | null = null;
+let cachedEffectiveSeries: SeriesRecord[] | null = null;
+let cachedAllMedia: MediaItem[] | null = null;
+let cachedByIdMap: Map<string, MediaItem> | null = null;
+let cachedSeriesByKeyMap: Map<string, SeriesRecord> | null = null;
+let cachedSections: DashboardSection[] | null = null;
+
+function invalidateCatalogCache(): void {
+  cachedEffectiveMovies = null;
+  cachedEffectiveSeries = null;
+  cachedAllMedia = null;
+  cachedByIdMap = null;
+  cachedSeriesByKeyMap = null;
+  cachedSections = null;
+}
 
 function normalizeStore(raw: Partial<AdminStoreData> | null | undefined): AdminStoreData {
+  const usedIds = new Set<string>(CATALOG_SHA_IDS);
+  const rawAdded = Array.isArray(raw?.addedMovies) ? raw.addedMovies : [];
+  const addedMovies: MediaItem[] = rawAdded.map((m) => {
+    const rawIdStr = String(m?.id ?? '').trim();
+    const id = /^sha-\d{4,12}$/i.test(rawIdStr)
+      ? rawIdStr.toLowerCase()
+      : generateUniqueShaId(usedIds, rawIdStr ? `custom:${rawIdStr}` : undefined);
+    usedIds.add(id);
+    const isSeries = Boolean(m?.is_series) || m?.type === 'SERIES' || m?.media_type === 'serie';
+    return {
+      ...m,
+      id,
+      streamurl: `/stream/${id}`,
+      downloadurl: `/download/${id}`,
+      series_code: isSeries ? String(m?.series_code || id) : id,
+    };
+  });
+
+  const updatedMovies: Record<string, Partial<MediaItem>> = {};
+  if (raw?.updatedMovies && typeof raw.updatedMovies === 'object') {
+    for (const [k, v] of Object.entries(raw.updatedMovies)) {
+      const mappedKey = resolveShaIdOrLegacy(k);
+      updatedMovies[mappedKey] = v;
+    }
+  }
+
+  const deletedMovieIds = Array.isArray(raw?.deletedMovieIds)
+    ? Array.from(
+        new Set(
+          raw.deletedMovieIds
+            .map((id) => resolveShaIdOrLegacy(String(id)))
+            .filter((s) => Boolean(s))
+        )
+      )
+    : [];
+
   return {
     adminPasswordHash: typeof raw?.adminPasswordHash === 'string' ? raw.adminPasswordHash : null,
     passwordUpdatedAt: typeof raw?.passwordUpdatedAt === 'string' ? raw.passwordUpdatedAt : null,
-    addedMovies: Array.isArray(raw?.addedMovies) ? raw.addedMovies : [],
-    updatedMovies:
-      raw?.updatedMovies && typeof raw.updatedMovies === 'object' ? raw.updatedMovies : {},
-    deletedMovieIds: Array.isArray(raw?.deletedMovieIds)
-      ? raw.deletedMovieIds.map(Number).filter((n) => Number.isFinite(n))
-      : [],
+    addedMovies,
+    updatedMovies,
+    deletedMovieIds,
     addedChannels: Array.isArray(raw?.addedChannels) ? raw.addedChannels : [],
     updatedChannels:
       raw?.updatedChannels && typeof raw.updatedChannels === 'object' ? raw.updatedChannels : {},
@@ -86,6 +138,7 @@ export function readAdminStore(): AdminStoreData {
 export function writeAdminStore(next: AdminStoreData): AdminStoreData {
   const normalized = normalizeStore(next);
   memoryCache = normalized;
+  invalidateCatalogCache();
   const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, STORE_PATH);
@@ -149,21 +202,25 @@ function slugifyTitle(value: string): string {
     .replace(/^-+|-+$/g, '') || 'series';
 }
 
-export function isBuiltinMovieId(id: number): boolean {
-  return CATALOG_MOVIES.some((m) => m.id === id);
+export function isBuiltinMovieId(id: string): boolean {
+  const canonical = resolveShaIdOrLegacy(id);
+  return CATALOG_MOVIES.some((m) => m.id === canonical);
 }
 
 export function normalizeNewMediaItem(
   raw: Partial<MediaItem>,
-  existingIds: Set<number>
+  existingIds: Set<string>
 ): MediaItem {
-  let id = Number(raw.id);
-  if (!Number.isFinite(id) || id <= 0) {
-    let candidate = 70000 + Math.floor(Math.random() * 25000);
-    while (existingIds.has(candidate)) {
-      candidate += 1;
-    }
-    id = candidate;
+  const mergedUsed = new Set<string>([...CATALOG_SHA_IDS, ...existingIds]);
+  const rawIdStr = String(raw.id || '').trim();
+  let id: string;
+  if (/^sha-\d{4,12}$/i.test(rawIdStr) && !mergedUsed.has(rawIdStr.toLowerCase())) {
+    id = rawIdStr.toLowerCase();
+  } else {
+    id = generateUniqueShaId(
+      mergedUsed,
+      rawIdStr && !/^(0|undefined|null)$/i.test(rawIdStr) ? `custom:${rawIdStr}` : undefined
+    );
   }
 
   const isSeries =
@@ -191,13 +248,14 @@ export function normalizeNewMediaItem(
     backdrop: cleanBackdrop,
     playingurl: cleanPlayingUrl,
     streamurl: `/stream/${id}`,
+    downloadurl: `/download/${id}`,
     description:
       String(raw.description || '').trim() ||
       `Added to UG SHACKS Movie API (${id}).`,
     type,
     media_type: isSeries ? 'serie' : 'movie',
     is_series: isSeries,
-    series_code: String(raw.series_code || id).trim() || String(id),
+    series_code: isSeries ? String(raw.series_code || id).trim() || id : id,
     ...(raw.series_title ? { series_title: String(raw.series_title).trim() } : {}),
     ...(raw.season !== undefined && Number.isFinite(Number(raw.season))
       ? { season: Number(raw.season) }
@@ -212,42 +270,51 @@ export function normalizeNewMediaItem(
 }
 
 export function getEffectiveCatalogMovies(): MediaItem[] {
+  if (cachedEffectiveMovies) return cachedEffectiveMovies;
   const store = readAdminStore();
-  const deleted = new Set<number>(store.deletedMovieIds);
-  const byId = new Map<number, MediaItem>();
+  const deleted = new Set<string>(store.deletedMovieIds);
+  const byId = new Map<string, MediaItem>();
 
   for (const item of store.addedMovies) {
     if (deleted.has(item.id)) continue;
-    const patch = store.updatedMovies[String(item.id)];
+    const patch = store.updatedMovies[item.id];
     byId.set(item.id, patch ? { ...item, ...patch, id: item.id } : item);
   }
 
   for (const base of CATALOG_MOVIES) {
     if (deleted.has(base.id) || byId.has(base.id)) continue;
-    const patch = store.updatedMovies[String(base.id)];
+    const patch = store.updatedMovies[base.id];
     byId.set(base.id, patch ? { ...base, ...patch, id: base.id } : base);
   }
 
-  return Array.from(byId.values());
+  cachedEffectiveMovies = Array.from(byId.values());
+  return cachedEffectiveMovies;
 }
 
 export function getEffectiveSeriesCatalog(): SeriesRecord[] {
+  if (cachedEffectiveSeries) return cachedEffectiveSeries;
   const store = readAdminStore();
-  const deleted = new Set<number>(store.deletedMovieIds);
+  const deleted = new Set<string>(store.deletedMovieIds);
   const effectiveMovies = getEffectiveCatalogMovies();
 
   const groupMap = new Map<string, MediaItem[]>();
+  const seenIdsPerSeries = new Map<string, Set<string>>();
 
   const pushEp = (rawEp: MediaItem) => {
     if (deleted.has(rawEp.id)) return;
-    const patch = store.updatedMovies[String(rawEp.id)];
+    const patch = store.updatedMovies[rawEp.id];
     const merged: MediaItem = patch ? { ...rawEp, ...patch, id: rawEp.id } : rawEp;
     if (!merged.is_series && merged.type !== 'SERIES') return;
     const key = String(merged.series_code || merged.id).trim();
-    const list = groupMap.get(key) || [];
-    if (!list.some((x) => x.id === merged.id)) {
-      list.push(merged);
+    let seen = seenIdsPerSeries.get(key);
+    if (!seen) {
+      seen = new Set<string>();
+      seenIdsPerSeries.set(key, seen);
     }
+    if (seen.has(merged.id)) return;
+    seen.add(merged.id);
+    const list = groupMap.get(key) || [];
+    list.push(merged);
     groupMap.set(key, list);
   };
 
@@ -266,17 +333,21 @@ export function getEffectiveSeriesCatalog(): SeriesRecord[] {
   }
 
   const usedSlugs = new Set<string>();
-  return Array.from(groupMap.entries()).map(([seriesCode, rawEps]) => {
+  const keyMap = new Map<string, SeriesRecord>();
+
+  cachedEffectiveSeries = Array.from(groupMap.entries()).map(([seriesCode, rawEps]) => {
     const sorted = [...rawEps].sort((a, b) => {
       const sa = a.season ?? 1;
       const sb = b.season ?? 1;
       if (sa !== sb) return sa - sb;
-      const ea = a.episode ?? a.id;
-      const eb = b.episode ?? b.id;
-      return ea - eb;
+      const ea = a.episode ?? 1;
+      const eb = b.episode ?? 1;
+      if (ea !== eb) return ea - eb;
+      return a.id.localeCompare(b.id);
     });
 
     const lead = sorted[0];
+    const leadImage = sorted.find((e) => Boolean(e.image))?.image || '';
     const cleanTitle =
       (lead.series_title || lead.title)
         .replace(/\s+—\s+S\d+E\d+$/i, '')
@@ -296,6 +367,10 @@ export function getEffectiveSeriesCatalog(): SeriesRecord[] {
       const code = ep.code || `S${String(sNum).padStart(2, '0')}E${String(eNum).padStart(2, '0')}`;
       const normalizedEp: MediaItem = {
         ...ep,
+        image: ep.image || leadImage,
+        backdrop: ep.backdrop || ep.image || leadImage,
+        streamurl: `/stream/${ep.id}`,
+        downloadurl: `/download/${ep.id}`,
         series_title: cleanTitle,
         season: sNum,
         episode: eNum,
@@ -316,7 +391,7 @@ export function getEffectiveSeriesCatalog(): SeriesRecord[] {
         season: seasonNum,
         title: `${cleanTitle} — Season ${seasonNum}`,
         series_code: seriesCode,
-        image: eps[0]?.image || lead.image,
+        image: eps.find((e) => Boolean(e.image))?.image || leadImage,
         vj: eps[0]?.vj || lead.vj,
         count: eps.length,
         episodes: eps,
@@ -324,7 +399,7 @@ export function getEffectiveSeriesCatalog(): SeriesRecord[] {
 
     const allEps = seasons.flatMap((s) => s.episodes);
 
-    return {
+    const record: SeriesRecord = {
       title: cleanTitle,
       slug,
       series_code: seriesCode,
@@ -332,16 +407,29 @@ export function getEffectiveSeriesCatalog(): SeriesRecord[] {
       season_count: seasons.length,
       episode_count: allEps.length,
       count: allEps.length,
-      image: lead.image,
+      image: leadImage,
       vj: lead.vj,
       description: lead.description,
       seasons,
     };
+
+    keyMap.set(seriesCode.toLowerCase(), record);
+    keyMap.set(slug.toLowerCase(), record);
+    keyMap.set(cleanTitle.toLowerCase(), record);
+    for (const ep of allEps) {
+      keyMap.set(ep.id.toLowerCase(), record);
+    }
+
+    return record;
   });
+
+  cachedSeriesByKeyMap = keyMap;
+  return cachedEffectiveSeries;
 }
 
 export function getEffectiveAllMediaItems(): MediaItem[] {
-  const map = new Map<number, MediaItem>();
+  if (cachedAllMedia) return cachedAllMedia;
+  const map = new Map<string, MediaItem>();
   for (const m of getEffectiveCatalogMovies()) {
     map.set(m.id, m);
   }
@@ -354,12 +442,39 @@ export function getEffectiveAllMediaItems(): MediaItem[] {
       }
     }
   }
-  return Array.from(map.values());
+  cachedByIdMap = map;
+  cachedAllMedia = Array.from(map.values());
+  return cachedAllMedia;
+}
+
+export function findEffectiveMediaById(rawId: string): MediaItem | undefined {
+  if (!cachedByIdMap) getEffectiveAllMediaItems();
+  const trimmed = String(rawId || '').trim();
+  if (!trimmed) return undefined;
+  return (
+    cachedByIdMap?.get(trimmed.toLowerCase()) ||
+    cachedByIdMap?.get(trimmed) ||
+    cachedByIdMap?.get(resolveShaIdOrLegacy(trimmed))
+  );
+}
+
+export function findEffectiveSeriesByKey(rawKey: string): SeriesRecord | undefined {
+  const key = rawKey.trim().toLowerCase();
+  if (!key) return undefined;
+  if (!cachedSeriesByKeyMap) getEffectiveSeriesCatalog();
+  const mappedSeries = LEGACY_SERIES_TO_SHA.get(rawKey.trim())?.toLowerCase();
+  const mappedMovie = resolveShaIdOrLegacy(rawKey.trim()).toLowerCase();
+  return (
+    cachedSeriesByKeyMap?.get(key) ||
+    (mappedSeries ? cachedSeriesByKeyMap?.get(mappedSeries) : undefined) ||
+    (mappedMovie ? cachedSeriesByKeyMap?.get(mappedMovie) : undefined)
+  );
 }
 
 export function getEffectiveDashboardSections(): DashboardSection[] {
+  if (cachedSections) return cachedSections;
   const movies = getEffectiveCatalogMovies();
-  return DASHBOARD_SECTIONS.map((sec) => {
+  cachedSections = DASHBOARD_SECTIONS.map((sec) => {
     if (sec.id === 4 || sec.id === 18 || sec.id === 20 || sec.id === 6 || sec.id === 22) {
       return { ...sec, count: Math.min(15, movies.length) };
     }
@@ -370,6 +485,7 @@ export function getEffectiveDashboardSections(): DashboardSection[] {
     const matched = movies.filter((m) => m.category_name.toLowerCase().includes(label)).length;
     return { ...sec, count: matched > 0 ? matched : sec.count };
   });
+  return cachedSections;
 }
 
 export function getEffectiveLiveChannels(): LiveChannel[] {
@@ -398,7 +514,7 @@ export interface AdminMediaRow extends MediaItem {
 export function getAdminCatalogRows(): AdminMediaRow[] {
   const store = readAdminStore();
   const addedIds = new Set(store.addedMovies.map((m) => m.id));
-  const editedIds = new Set(Object.keys(store.updatedMovies).map(Number));
+  const editedIds = new Set(Object.keys(store.updatedMovies));
 
   return getEffectiveCatalogMovies().map((item) => ({
     ...item,

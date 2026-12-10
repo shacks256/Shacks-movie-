@@ -8,11 +8,19 @@ import { fileURLToPath } from 'url';
 import {
   AUDIT_REPORT,
   ENDPOINT_PRESETS,
+  LEGACY_SERIES_TO_SHA,
+  SAMPLE_BUTTERFLY,
+  SAMPLE_JUST_SAY_IT,
+  SAMPLE_PSYCHOKINESIS,
+  SAMPLE_SACRIFICE,
   WORKER_CODE_DATA,
   resolveFallbackStreamUrl,
+  resolveShaIdOrLegacy,
 } from './server/data.ts';
 import { createAdminRouter } from './server/admin-routes.ts';
 import {
+  findEffectiveMediaById,
+  findEffectiveSeriesByKey,
   getEffectiveAllMediaItems,
   getEffectiveCatalogMovies,
   getEffectiveDashboardSections,
@@ -28,7 +36,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const UPSTREAM_SOURCE = process.env.UPSTREAM_API_URL?.trim() || '';
 const UPSTREAM_KEY = process.env.UPSTREAM_API_KEY?.trim() || '';
 const MEDIA_FETCH_UA = 'Mozilla/5.0 (compatible; UGShacksGateway/1.0)';
-const MAX_REGISTRY_SIZE = 10000;
+const MAX_REGISTRY_SIZE = 100000;
 const BAN_DURATION_MS = 15 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 10 * 1000;
 const API_BURST_LIMIT = 45;
@@ -201,8 +209,11 @@ function registerVideo(id: string, rawUrl?: string, title = 'media'): void {
 }
 
 function toPublicMediaItem(raw: Partial<MediaItem>, baseUrl: string): MediaItem {
-  const id = Number(raw.id) || 0;
-  const idStr = String(id || raw.series_code || '0');
+  const rawIdVal = String(raw.id || raw.series_code || '0').trim();
+  const idStr = resolveShaIdOrLegacy(rawIdVal) || rawIdVal || '0';
+  const rawSeriesCode = String(raw.series_code || idStr).trim();
+  const resolvedSeriesCode =
+    LEGACY_SERIES_TO_SHA.get(rawSeriesCode) || resolveShaIdOrLegacy(rawSeriesCode) || idStr;
 
   if (raw.playingurl) {
     registerVideo(idStr, raw.playingurl, raw.title || `media_${idStr}`);
@@ -213,10 +224,10 @@ function toPublicMediaItem(raw: Partial<MediaItem>, baseUrl: string): MediaItem 
   if (raw.backdrop) {
     registerImage(`b:${idStr}`, raw.backdrop);
   }
-  if (raw.series_code && id) {
-    setBoundedMap(seriesCodeIndex, String(raw.series_code).trim().toLowerCase(), idStr);
+  if (resolvedSeriesCode && idStr !== '0') {
+    setBoundedMap(seriesCodeIndex, resolvedSeriesCode.toLowerCase(), idStr);
     if (raw.image) {
-      registerImage(`s:${String(raw.series_code).trim()}`, raw.image);
+      registerImage(`s:${resolvedSeriesCode}`, raw.image);
     }
   }
 
@@ -225,9 +236,10 @@ function toPublicMediaItem(raw: Partial<MediaItem>, baseUrl: string): MediaItem 
     ? safeExternalUrl(raw.backdrop)
     : publicImage;
   const publicStream = `${baseUrl}/stream/${idStr}`;
+  const publicDownload = `${baseUrl}/download/${idStr}`;
 
   return {
-    id,
+    id: idStr,
     title: sanitizeText(raw.title, `Media #${idStr}`),
     vj: sanitizeText(raw.vj, 'VJ Junior') || 'VJ Junior',
     category_id: String(raw.category_id || '1'),
@@ -241,6 +253,7 @@ function toPublicMediaItem(raw: Partial<MediaItem>, baseUrl: string): MediaItem 
     backdrop: publicBackdrop,
     playingurl: publicStream,
     streamurl: publicStream,
+    downloadurl: publicDownload,
     description: sanitizeText(
       raw.description,
       `Streamed via UG SHACKS Movie API (${idStr}).`
@@ -250,8 +263,8 @@ function toPublicMediaItem(raw: Partial<MediaItem>, baseUrl: string): MediaItem 
     is_series:
       Boolean(raw.is_series) ||
       raw.type === 'SERIES' ||
-      Boolean(raw.series_code && String(raw.series_code) !== idStr),
-    series_code: String(raw.series_code || idStr),
+      Boolean(resolvedSeriesCode && resolvedSeriesCode !== idStr),
+    series_code: resolvedSeriesCode,
     ...(raw.series_title ? { series_title: sanitizeText(raw.series_title) } : {}),
     ...(raw.season !== undefined ? { season: raw.season } : {}),
     ...(raw.episode !== undefined ? { episode: raw.episode } : {}),
@@ -376,9 +389,9 @@ async function tryUpstreamJson<T>(routePath: string): Promise<T | null> {
 }
 
 function findLocalMediaById(rawId: string): MediaItem | undefined {
-  const numId = Number(rawId);
-  if (!Number.isFinite(numId)) return undefined;
-  return getEffectiveAllMediaItems().find((item) => item.id === numId);
+  const cleanId = String(rawId || '').trim();
+  if (!SAFE_ID_REGEX.test(cleanId)) return undefined;
+  return findEffectiveMediaById(cleanId);
 }
 
 async function fetchRawMediaById(rawId: string): Promise<MediaItem | undefined> {
@@ -390,26 +403,7 @@ async function fetchRawMediaById(rawId: string): Promise<MediaItem | undefined> 
 }
 
 function findLocalSeriesByKey(rawKey: string): SeriesRecord | undefined {
-  const key = rawKey.trim().toLowerCase();
-  if (!key) return undefined;
-
-  const seriesCatalog = getEffectiveSeriesCatalog();
-  const byCode = seriesCatalog.find(
-    (s) => s.series_code.toLowerCase() === key || s.series_codes.includes(key)
-  );
-  if (byCode) return byCode;
-
-  const numId = Number(key);
-  if (Number.isFinite(numId)) {
-    const byEpisodeId = seriesCatalog.find((s) =>
-      s.seasons.some((season) => season.episodes.some((ep) => ep.id === numId))
-    );
-    if (byEpisodeId) return byEpisodeId;
-  }
-
-  return seriesCatalog.find(
-    (s) => s.slug.toLowerCase() === key || s.title.toLowerCase() === key
-  );
+  return findEffectiveSeriesByKey(rawKey);
 }
 
 async function resolveVideoTarget(
@@ -619,7 +613,7 @@ async function warmRegistries(): Promise<void> {
   }
 }
 
-function handleCatalogMutated(removedIds?: number[], removedChannelIds?: string[]): void {
+function handleCatalogMutated(removedIds?: string[], removedChannelIds?: string[]): void {
   if (Array.isArray(removedIds)) {
     for (const id of removedIds) {
       const idStr = String(id);
@@ -791,11 +785,17 @@ async function createApp() {
     const wantsHtmlPage =
       accept.includes('text/html') &&
       !reqPath.startsWith('/stream/') &&
+      !reqPath.startsWith('/download/') &&
+      !reqPath.startsWith('/dl/') &&
       !reqPath.startsWith('/movie/') &&
       !reqPath.startsWith('/api/');
 
     if (
-      (!ua && !reqPath.startsWith('/stream/') && !reqPath.startsWith('/img/')) ||
+      (!ua &&
+        !reqPath.startsWith('/stream/') &&
+        !reqPath.startsWith('/download/') &&
+        !reqPath.startsWith('/dl/') &&
+        !reqPath.startsWith('/img/')) ||
       ((isFrontendHtmlOrBundle || wantsHtmlPage) &&
         CLI_HTML_SCRAPER_UA_REGEX.test(ua) &&
         !accept.includes('application/json'))
@@ -804,9 +804,11 @@ async function createApp() {
       return;
     }
 
-    // 6. Burst rate limiter on API/HTML routes (excludes byte-range video, artwork, and Vite dev assets)
+    // 6. Burst rate limiter on API/HTML routes (excludes byte-range video, downloads, artwork, and Vite dev assets)
     const exemptFromBurstLimit =
       reqPath.startsWith('/stream/') ||
+      reqPath.startsWith('/download/') ||
+      reqPath.startsWith('/dl/') ||
       (reqPath.startsWith('/movie/') && reqPath.endsWith('/play')) ||
       reqPath.startsWith('/img/') ||
       reqPath.startsWith('/assets/') ||
@@ -861,6 +863,8 @@ async function createApp() {
         `${baseUrl}/movie/:id/play`,
         `${baseUrl}/series/:id`,
         `${baseUrl}/stream/:id`,
+        `${baseUrl}/download/:id`,
+        `${baseUrl}/dl/:id`,
         `${baseUrl}/img/m/:id.jpg`,
         `${baseUrl}/api/dl/:id`,
         `${baseUrl}/api/preview/v2/:id`,
@@ -894,11 +898,23 @@ async function createApp() {
       return;
     }
 
-    const catalogMovies = getEffectiveCatalogMovies().map((m) => toPublicMediaItem(m, baseUrl));
+    const effectiveMovies = getEffectiveCatalogMovies();
+    const effectiveSeries = getEffectiveSeriesCatalog();
+    const limitParam = Number(req.query.limit || 780);
+    const offsetParam = Math.max(0, Number(req.query.offset || 0));
+    const safeLimit = Number.isFinite(limitParam) ? Math.min(1500, Math.max(24, limitParam)) : 780;
+
+    const sliced = effectiveMovies
+      .slice(offsetParam, offsetParam + safeLimit)
+      .map((m) => toPublicMediaItem(m, baseUrl));
+
     res.json({
       sections: getEffectiveDashboardSections(),
-      unique_movies: catalogMovies.length,
-      movies: catalogMovies,
+      unique_movies: effectiveMovies.length,
+      total_catalog: effectiveMovies.length,
+      total_series: effectiveSeries.length,
+      returned_count: sliced.length,
+      movies: sliced,
     });
   });
 
@@ -909,6 +925,9 @@ async function createApp() {
       .trim()
       .slice(0, 120);
     const typeFilter = String(req.query.type || 'all').trim().toLowerCase();
+    const limitParam = Number(req.query.limit || 120);
+    const movieLimit = Number.isFinite(limitParam) ? Math.min(250, Math.max(10, limitParam)) : 120;
+    const seriesLimit = 25;
 
     const upstream = await tryUpstreamJson<{
       query?: string;
@@ -945,9 +964,9 @@ async function createApp() {
     const effectiveMovies = getEffectiveCatalogMovies();
     const effectiveSeries = getEffectiveSeriesCatalog();
 
-    const matchedMovies = effectiveMovies.filter((item) => {
-      if (typeFilter === 'movie' && item.is_series) return false;
-      if (typeFilter === 'serie' && !item.is_series) return false;
+    const rawMatchedMovies = effectiveMovies.filter((item) => {
+      if (item.is_series) return false;
+      if (typeFilter === 'serie') return false;
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
@@ -956,38 +975,46 @@ async function createApp() {
         item.description.toLowerCase().includes(q) ||
         String(item.id).includes(q)
       );
-    })
-      .filter((item) => !item.is_series)
-      .map((m) => toPublicMediaItem(m, baseUrl));
+    });
 
-    const matchedSeries = effectiveSeries.filter((series) => {
-      if (typeFilter === 'movie') return false;
-      if (!q) return true;
-      const seriesHit =
-        series.title.toLowerCase().includes(q) ||
-        series.slug.toLowerCase().includes(q) ||
-        series.vj.toLowerCase().includes(q) ||
-        series.description.toLowerCase().includes(q) ||
-        series.series_code.includes(q);
-      const epHit = series.seasons.some((season) =>
-        season.episodes.some(
-          (ep) =>
-            ep.title.toLowerCase().includes(q) ||
-            ep.description.toLowerCase().includes(q) ||
-            ep.category_name.toLowerCase().includes(q) ||
-            String(ep.id).includes(q)
-        )
-      );
-      return seriesHit || epHit;
-    }).map((s) => toPublicSeries(s, baseUrl));
+    const rawMatchedSeries =
+      typeFilter === 'movie'
+        ? []
+        : effectiveSeries.filter((series) => {
+            if (!q) return true;
+            const seriesHit =
+              series.title.toLowerCase().includes(q) ||
+              series.slug.toLowerCase().includes(q) ||
+              series.vj.toLowerCase().includes(q) ||
+              series.description.toLowerCase().includes(q) ||
+              series.series_code.toLowerCase().includes(q);
+            if (seriesHit) return true;
+            return series.seasons.some((season) =>
+              season.episodes.some(
+                (ep) =>
+                  ep.title.toLowerCase().includes(q) ||
+                  ep.vj.toLowerCase().includes(q) ||
+                  ep.category_name.toLowerCase().includes(q) ||
+                  String(ep.id).includes(q)
+              )
+            );
+          });
+
+    const matchedMovies = rawMatchedMovies
+      .slice(0, movieLimit)
+      .map((m) => toPublicMediaItem(m, baseUrl));
+    const matchedSeries = rawMatchedSeries
+      .slice(0, seriesLimit)
+      .map((s) => toPublicSeries(s, baseUrl));
 
     const items = [
       ...matchedMovies,
-      ...matchedSeries.flatMap((s) => s.episodes || []),
+      ...matchedSeries.flatMap((s) => s.episodes || []).slice(0, 180),
     ];
 
     const total =
-      matchedMovies.length + matchedSeries.reduce((acc, s) => acc + s.episode_count, 0);
+      rawMatchedMovies.length +
+      rawMatchedSeries.reduce((acc, s) => acc + s.episode_count, 0);
 
     res.json({
       query,
@@ -1294,11 +1321,11 @@ async function createApp() {
     <div id="status" class="status">Ready to download</div>
     <div class="row">
       <button id="dlBtn" class="primary" onclick="startDownload()">Start MP4 Download</button>
-      <a class="btn" href="${escapeHtml(baseUrl)}/movie/${encodeURIComponent(id)}/play">Watch in Browser</a>
     </div>
   </div>
   <script>
     const STREAM_URL = ${JSON.stringify(streamUrl)};
+    const DOWNLOAD_URL = ${JSON.stringify(`${baseUrl}/download/${encodeURIComponent(id)}`)};
     const FILE_NAME = ${JSON.stringify(safeFile)};
     const TOTAL = ${Number(totalBytes) || 0};
     const CHUNK = ${MAX_STREAM_CHUNK};
@@ -1335,7 +1362,13 @@ async function createApp() {
           status.textContent = 'Download complete: ' + FILE_NAME;
         } else {
           if (total > 600 * 1024 * 1024) {
-            status.textContent = 'Large file (' + (total / 1048576).toFixed(0) + ' MB) — use Desktop Chrome for chunked save or Watch in Browser.';
+            status.textContent = 'Starting direct MP4 download (' + (total / 1048576).toFixed(0) + ' MB)...';
+            const directLink = document.createElement('a');
+            directLink.href = DOWNLOAD_URL;
+            directLink.download = FILE_NAME;
+            document.body.appendChild(directLink);
+            directLink.click();
+            directLink.remove();
             btn.disabled = false;
             return;
           }
@@ -1498,6 +1531,114 @@ async function createApp() {
     }
   };
 
+  const proxyDirectDownload = async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SAFE_ID_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid download ID' });
+      return;
+    }
+
+    const resolved = await resolveVideoTarget(id);
+    if (!resolved?.url) {
+      res.status(404).json({ error: `Media #${id} not found` });
+      return;
+    }
+
+    try {
+      const targetUrl = resolved.url;
+      const fetchHeaders: Record<string, string> = {
+        'User-Agent': MEDIA_FETCH_UA,
+      };
+      if (req.method !== 'HEAD' && req.headers.range) {
+        fetchHeaders.Range = String(req.headers.range);
+        if (req.headers['if-range']) {
+          fetchHeaders['If-Range'] = String(req.headers['if-range']);
+        }
+      }
+
+      const fetchFullUpstream = async (url: string) => {
+        const controller = new AbortController();
+        // Only time out connection/headers; pipe body continuously for large downloads
+        const connectTimer = setTimeout(() => controller.abort(), 20000);
+        try {
+          const upstreamRes = await fetch(safeExternalUrl(url), {
+            method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+            headers: fetchHeaders,
+            redirect: 'follow',
+            signal: controller.signal,
+          });
+          clearTimeout(connectTimer);
+          return upstreamRes;
+        } catch (err) {
+          clearTimeout(connectTimer);
+          throw err;
+        }
+      };
+
+      let upstream = await fetchFullUpstream(targetUrl);
+      if (!upstream.ok && upstream.status !== 206) {
+        const localFallback = findLocalMediaById(id);
+        if (localFallback?.playingurl && localFallback.playingurl !== targetUrl) {
+          upstream = await fetchFullUpstream(localFallback.playingurl);
+        }
+      }
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status === 416 ? 416 : 502).json({
+          error:
+            upstream.status === 416
+              ? 'Requested byte range out of bounds'
+              : 'Direct download temporarily unavailable',
+        });
+        return;
+      }
+
+      res.status(upstream.status);
+      const safeHeaders = ['content-length', 'content-range', 'accept-ranges', 'etag'];
+      for (const h of safeHeaders) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (!upstream.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
+      const upstreamCt = upstream.headers.get('content-type') || '';
+      res.setHeader(
+        'Content-Type',
+        upstreamCt && !upstreamCt.includes('text/html') ? upstreamCt : 'video/mp4'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      const cleanName =
+        (resolved.title || `ugshacks_${id}`)
+          .replace(/[^a-zA-Z0-9._ -]+/g, '_')
+          .replace(/\s+/g, '_')
+          .replace(/^_+|_+$/g, '') || `ugshacks_${id}`;
+      const safeFilename = cleanName.toLowerCase().endsWith('.mp4') ? cleanName : `${cleanName}.mp4`;
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+
+      if (req.method === 'HEAD' || !upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as import('stream/web').ReadableStream
+      );
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      req.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Direct download temporarily unavailable' });
+      }
+    }
+  };
+
   // All playback & download routes stream directly through UG SHACKS Movie API (no external Location leaks)
   app.get('/stream/:id', (req, res) => proxyVideoStream(req, res, false));
   app.head('/stream/:id', (req, res) => proxyVideoStream(req, res, false));
@@ -1505,6 +1646,10 @@ async function createApp() {
   app.head('/movie/:id/play', (req, res) => proxyVideoStream(req, res, false));
   app.get('/api/dl/:id', (req, res) => proxyVideoStream(req, res, true));
   app.head('/api/dl/:id', (req, res) => proxyVideoStream(req, res, true));
+  app.get('/download/:id', proxyDirectDownload);
+  app.head('/download/:id', proxyDirectDownload);
+  app.get('/dl/:id', proxyDirectDownload);
+  app.head('/dl/:id', proxyDirectDownload);
 
   app.get('/api/channels', async (req: Request, res: Response) => {
     const baseUrl = getPublicOrigin(req);
@@ -1519,12 +1664,14 @@ async function createApp() {
   app.get('/api/presets', (req: Request, res: Response) => {
     const baseUrl = getPublicOrigin(req);
     const localizedPresets = ENDPOINT_PRESETS.map((preset) => {
-      const sampleId =
+      const sampleItem =
         preset.id === 'direct-movie-query'
-          ? '67906'
+          ? SAMPLE_JUST_SAY_IT
           : preset.id === 'series-resolver'
-            ? '68025'
-            : '68033';
+            ? SAMPLE_BUTTERFLY
+            : preset.id === 'preview-enrich'
+              ? SAMPLE_SACRIFICE
+              : SAMPLE_PSYCHOKINESIS;
 
       return {
         ...preset,
@@ -1538,38 +1685,44 @@ async function createApp() {
           body:
             preset.id === 'preview-enrich'
               ? {
-                  preview: {
-                    id: 68033,
-                    title: 'Psychokinesis',
-                    image: 'https://apposters.b-cdn.net/laba/yo/naki/rR1v2217.jpg',
-                    playingUrl: `${baseUrl}/stream/68033`,
-                    nxt_playing_url: `${baseUrl}/stream/68033`,
-                    streamUrl: `${baseUrl}/stream/68033`,
-                    quality: '1080p HD',
-                    duration: '01h 41m',
-                    vj: 'Vj Soul',
-                  },
+                  query: 'Sacrifice',
+                  total: 1,
+                  movies: [
+                    {
+                      id: SAMPLE_SACRIFICE.id,
+                      title: SAMPLE_SACRIFICE.title,
+                      vj: SAMPLE_SACRIFICE.vj,
+                      image: SAMPLE_SACRIFICE.image,
+                      playingurl: `${baseUrl}/stream/${SAMPLE_SACRIFICE.id}`,
+                      streamurl: `${baseUrl}/stream/${SAMPLE_SACRIFICE.id}`,
+                      downloadurl: `${baseUrl}/download/${SAMPLE_SACRIFICE.id}`,
+                      quality: SAMPLE_SACRIFICE.quality,
+                      duration: SAMPLE_SACRIFICE.duration,
+                    },
+                  ],
                 }
               : preset.id === 'direct-movie-query'
                 ? {
-                    id: 67906,
-                    title: 'Just Say It: Merry Hearts Tumbeetu',
-                    vj: 'VJ Junior',
-                    size: '893.34 MB',
-                    duration: '01h 28m',
-                    image: 'https://apposters.b-cdn.net/laba/yo/naki/ZOZC7894.jpg',
-                    playingurl: `${baseUrl}/stream/67906`,
-                    streamurl: `${baseUrl}/stream/67906`,
+                    id: SAMPLE_JUST_SAY_IT.id,
+                    title: SAMPLE_JUST_SAY_IT.title,
+                    vj: SAMPLE_JUST_SAY_IT.vj,
+                    size: SAMPLE_JUST_SAY_IT.size,
+                    duration: SAMPLE_JUST_SAY_IT.duration,
+                    image: SAMPLE_JUST_SAY_IT.image,
+                    playingurl: `${baseUrl}/stream/${SAMPLE_JUST_SAY_IT.id}`,
+                    streamurl: `${baseUrl}/stream/${SAMPLE_JUST_SAY_IT.id}`,
+                    downloadurl: `${baseUrl}/download/${SAMPLE_JUST_SAY_IT.id}`,
                   }
                 : preset.id === 'series-resolver'
                   ? {
                       title: 'Butterfly',
                       slug: 'butterfly',
-                      series_code: '12639',
+                      series_code: SAMPLE_BUTTERFLY.series_code,
                       season_count: 1,
                       episode_count: 1,
-                      image: 'https://apposters.b-cdn.net/laba/yo/naki/Z8og3773.jpg',
-                      sampleStream: `${baseUrl}/stream/${sampleId}`,
+                      image: SAMPLE_BUTTERFLY.image,
+                      sampleStream: `${baseUrl}/stream/${sampleItem.id}`,
+                      sampleDownload: `${baseUrl}/download/${sampleItem.id}`,
                     }
                   : '',
         },
@@ -1599,8 +1752,8 @@ async function createApp() {
     res.json(AUDIT_REPORT);
   });
 
-  // Shorthand numeric route /:id -> movie JSON resolver
-  app.get(/^\/(\d+)$/, async (req: Request, res: Response) => {
+  // Shorthand route /:id -> movie JSON resolver (supports sha-<digits> and legacy numeric IDs)
+  app.get(/^\/(sha-\d+|\d+)$/i, async (req: Request, res: Response) => {
     const baseUrl = getPublicOrigin(req);
     const id = req.params[0];
     const raw = await fetchRawMediaById(id);

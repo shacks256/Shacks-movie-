@@ -1,3 +1,7 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import type {
   AuditReport,
   DashboardSection,
@@ -5,11 +9,87 @@ import type {
   LiveChannel,
   MediaItem,
   SeriesRecord,
+  SeriesSeason,
   WorkerCodePayload,
 } from '../src/types.ts';
 import { EXTRA_CATALOG_TUPLES } from './extra-catalog.ts';
 
+const __dataFilename = fileURLToPath(import.meta.url);
+const __dataDirname = path.dirname(__dataFilename);
+const NAMZ_ORIGIN = 'https://namzentertainments.xyz/';
 const POSTER_BASE = 'https://apposters.b-cdn.net/laba/yo/naki/';
+
+export const LEGACY_TO_SHA_ID = new Map<string, string>();
+export const LEGACY_SERIES_TO_SHA = new Map<string, string>();
+export const CATALOG_SHA_IDS = new Set<string>();
+
+function computeMixInt(seed: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+export function generateUniqueShaId(used: Set<string>, seed?: string): string {
+  const baseInt = seed ? computeMixInt(seed) : crypto.randomInt(10000, 99999);
+  let slot = (baseInt % 90000) + 10000;
+  for (let i = 0; i < 90000; i++) {
+    const candidate = `sha-${slot}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+    slot = ((slot - 10000 + 7919) % 90000) + 10000;
+  }
+  let sixSlot = (baseInt % 900000) + 100000;
+  while (used.has(`sha-${sixSlot}`)) {
+    sixSlot = ((sixSlot - 100000 + 7919) % 900000) + 100000;
+  }
+  const fallback = `sha-${sixSlot}`;
+  used.add(fallback);
+  return fallback;
+}
+
+export function toShaMovieId(rawId: number | string): string {
+  const key = String(rawId).trim();
+  if (/^sha-\d{4,12}$/i.test(key)) {
+    const normalized = key.toLowerCase();
+    CATALOG_SHA_IDS.add(normalized);
+    return normalized;
+  }
+  const existing = LEGACY_TO_SHA_ID.get(key);
+  if (existing) return existing;
+  const sha = generateUniqueShaId(CATALOG_SHA_IDS, `movie:${key}`);
+  LEGACY_TO_SHA_ID.set(key, sha);
+  return sha;
+}
+
+export function toShaSeriesCode(rawCode: string): string {
+  const key = String(rawCode).trim();
+  if (/^sha-\d{4,12}$/i.test(key)) {
+    const normalized = key.toLowerCase();
+    CATALOG_SHA_IDS.add(normalized);
+    return normalized;
+  }
+  const existing = LEGACY_SERIES_TO_SHA.get(key);
+  if (existing) return existing;
+  const sha = generateUniqueShaId(CATALOG_SHA_IDS, `series:${key}`);
+  LEGACY_SERIES_TO_SHA.set(key, sha);
+  return sha;
+}
+
+export function resolveShaIdOrLegacy(rawId: string): string {
+  const trimmed = String(rawId || '').trim();
+  if (/^sha-\d{4,12}$/i.test(trimmed)) return trimmed.toLowerCase();
+  return LEGACY_TO_SHA_ID.get(trimmed) || trimmed;
+}
 
 export const DASHBOARD_SECTIONS: DashboardSection[] = [
   { id: 4, category: 'Latest on UG SHACKS', count: 15 },
@@ -2799,7 +2879,7 @@ const SHELF_GROUPS: Array<{ section: string; items: ShelfTuple[] }> = [
 
 const rawPrimaryMovies: MediaItem[] = [...PRIMARY_CATALOG_TUPLES, ...EXTRA_CATALOG_TUPLES].map(
   ([
-    id,
+    rawId,
     title,
     vj,
     category_id,
@@ -2810,8 +2890,10 @@ const rawPrimaryMovies: MediaItem[] = [...PRIMARY_CATALOG_TUPLES, ...EXTRA_CATAL
     playingurl,
     description,
     is_series,
-    series_code,
+    rawSeriesCode,
   ]) => {
+    const id = toShaMovieId(rawId);
+    const series_code = is_series ? toShaSeriesCode(rawSeriesCode || String(rawId)) : id;
     const image = `${POSTER_BASE}${imgFile}`;
     return {
       id,
@@ -2825,6 +2907,7 @@ const rawPrimaryMovies: MediaItem[] = [...PRIMARY_CATALOG_TUPLES, ...EXTRA_CATAL
       backdrop: image,
       playingurl,
       streamurl: `/stream/${id}`,
+      downloadurl: `/download/${id}`,
       description,
       type: is_series ? 'SERIES' : 'MOVIE',
       media_type: is_series ? 'serie' : 'movie',
@@ -2840,12 +2923,13 @@ export const PLAYABLE_STREAM_POOL: Array<{ category_id: string; url: string }> =
   .filter((m) => /^https?:\/\//i.test(m.playingurl))
   .map((m) => ({ category_id: m.category_id, url: m.playingurl }));
 
-export function resolveFallbackStreamUrl(id: number, category_id?: string): string {
+export function resolveFallbackStreamUrl(id: string | number, category_id?: string): string {
   const byCategory = category_id
     ? PLAYABLE_STREAM_POOL.filter((item) => item.category_id === category_id)
     : [];
   const pool = byCategory.length > 0 ? byCategory : PLAYABLE_STREAM_POOL;
-  const idx = Math.abs(id) % pool.length;
+  const seedNum = typeof id === 'number' ? Math.abs(id) : computeMixInt(String(id));
+  const idx = seedNum % pool.length;
   return pool[idx]?.url || PLAYABLE_STREAM_POOL[0].url;
 }
 
@@ -2861,7 +2945,8 @@ const primaryMovies: MediaItem[] = rawPrimaryDeduped.map((m) => ({
 }));
 
 const shelfMovies: MediaItem[] = SHELF_GROUPS.flatMap((group) =>
-  group.items.map(([id, title, category_id, imgFile, vj, description]) => {
+  group.items.map(([rawId, title, category_id, imgFile, vj, description]) => {
+    const id = toShaMovieId(rawId);
     const image = `${POSTER_BASE}${imgFile}`;
     return {
       id,
@@ -2875,18 +2960,108 @@ const shelfMovies: MediaItem[] = SHELF_GROUPS.flatMap((group) =>
       backdrop: image,
       playingurl: resolveFallbackStreamUrl(id, category_id),
       streamurl: `/stream/${id}`,
+      downloadurl: `/download/${id}`,
       description,
       type: 'MOVIE' as const,
       media_type: 'movie' as const,
       is_series: false,
-      series_code: String(id),
+      series_code: id,
       quality: '1080p HD',
     };
   })
 );
 
-const catalogById = new Map<number, MediaItem>();
-for (const item of [...primaryMovies, ...shelfMovies]) {
+type NamzCompactTuple = [
+  number,
+  string,
+  string,
+  string,
+  string,
+  string,
+  0 | 1,
+  string,
+  string,
+  number,
+  number,
+  string?,
+];
+
+function expandPosterRef(ref?: string): string {
+  if (!ref || typeof ref !== 'string') return '';
+  if (ref.startsWith('M:')) return `https://m.media-amazon.com/images/M/${ref.slice(2)}`;
+  if (ref.startsWith('P:')) return `https://apposters.b-cdn.net/laba/yo/naki/${ref.slice(2)}`;
+  if (ref.startsWith('T:')) return `https://static.tvmaze.com/uploads/images/${ref.slice(2)}`;
+  return /^https?:\/\//i.test(ref) ? ref : '';
+}
+
+function loadNamzCatalogItems(): MediaItem[] {
+  const jsonPath = path.resolve(__dataDirname, 'namz-catalog.json');
+  if (!fs.existsSync(jsonPath)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as NamzCompactTuple[];
+    return raw.map(
+      ([
+        rawId,
+        title,
+        vj,
+        category_id,
+        category_name,
+        relPath,
+        isSeriesNum,
+        rawSeriesCode,
+        series_title,
+        season,
+        episode,
+        posterRef,
+      ]) => {
+        const id = toShaMovieId(rawId);
+        const is_series = isSeriesNum === 1;
+        const series_code = is_series ? toShaSeriesCode(rawSeriesCode || String(rawId)) : id;
+        const code = is_series
+          ? `S${String(season || 1).padStart(2, '0')}E${String(episode || 1).padStart(2, '0')}`
+          : undefined;
+        const posterUrl = expandPosterRef(posterRef);
+        return {
+          id,
+          title,
+          vj,
+          category_id,
+          category_name,
+          duration: is_series ? '00h 45m' : '01h 32m',
+          size: is_series ? '450 MB' : '850 MB',
+          image: posterUrl,
+          backdrop: posterUrl,
+          playingurl: `${NAMZ_ORIGIN}${relPath}`,
+          streamurl: `/stream/${id}`,
+          downloadurl: `/download/${id}`,
+          description: is_series
+            ? `${series_title} Season ${season || 1} Episode ${episode || 1} (${vj}). Streamed via UG SHACKS Movie API.`
+            : `${title} (${vj}) — ${category_name}. Streamed via UG SHACKS Movie API.`,
+          type: is_series ? ('SERIES' as const) : ('MOVIE' as const),
+          media_type: is_series ? ('serie' as const) : ('movie' as const),
+          is_series,
+          series_code,
+          ...(is_series
+            ? {
+                series_title: series_title || title,
+                season: season || 1,
+                episode: episode || 1,
+                code,
+              }
+            : {}),
+          quality: '1080p HD',
+        };
+      }
+    );
+  } catch {
+    return [];
+  }
+}
+
+const namzItems: MediaItem[] = loadNamzCatalogItems();
+
+const catalogById = new Map<string, MediaItem>();
+for (const item of [...primaryMovies, ...shelfMovies, ...namzItems]) {
   if (!catalogById.has(item.id)) {
     catalogById.set(item.id, item);
   }
@@ -2901,7 +3076,7 @@ function slugifyTitle(value: string): string {
 }
 
 const seriesGroupMap = new Map<string, MediaItem[]>();
-for (const ep of primaryMovies) {
+for (const ep of [...primaryMovies, ...namzItems]) {
   if (!ep.is_series) continue;
   const key = String(ep.series_code || ep.id);
   const arr = seriesGroupMap.get(key) || [];
@@ -2912,9 +3087,21 @@ for (const ep of primaryMovies) {
 const usedSlugs = new Set<string>();
 export const SERIES_CATALOG: SeriesRecord[] = Array.from(seriesGroupMap.entries()).map(
   ([seriesCode, groupEps]) => {
-    const sorted = [...groupEps].sort((a, b) => a.id - b.id);
+    const sorted = [...groupEps].sort((a, b) => {
+      const sa = a.season ?? 1;
+      const sb = b.season ?? 1;
+      if (sa !== sb) return sa - sb;
+      const ea = a.episode ?? computeMixInt(a.id);
+      const eb = b.episode ?? computeMixInt(b.id);
+      return ea - eb;
+    });
     const lead = sorted[0];
-    const cleanTitle = lead.title.replace(/\s+\d+$/, '').trim() || lead.title;
+    const leadImage = sorted.find((e) => Boolean(e.image))?.image || '';
+    const cleanTitle =
+      (lead.series_title || lead.title)
+        .replace(/\s+—\s+S\d+E\d+$/i, '')
+        .replace(/\s+\d+$/, '')
+        .trim() || lead.title;
 
     let slug = slugifyTitle(cleanTitle);
     if (usedSlugs.has(slug)) {
@@ -2922,40 +3109,55 @@ export const SERIES_CATALOG: SeriesRecord[] = Array.from(seriesGroupMap.entries(
     }
     usedSlugs.add(slug);
 
-    const mappedEpisodes: MediaItem[] = sorted.map((ep, idx) => ({
-      ...ep,
-      title: sorted.length === 1 ? `${ep.title} — S01E01` : ep.title,
-      series_title: cleanTitle,
-      season: 1,
-      episode: idx + 1,
-      code: `S01E${String(idx + 1).padStart(2, '0')}`,
-      type: 'SERIES',
-      media_type: 'serie',
-      is_series: true,
-    }));
+    const seasonMap = new Map<number, MediaItem[]>();
+    sorted.forEach((ep, idx) => {
+      const sNum = ep.season && ep.season > 0 ? ep.season : 1;
+      const eNum = ep.episode && ep.episode > 0 ? ep.episode : idx + 1;
+      const code = ep.code || `S${String(sNum).padStart(2, '0')}E${String(eNum).padStart(2, '0')}`;
+      const mappedEp: MediaItem = {
+        ...ep,
+        image: ep.image || leadImage,
+        backdrop: ep.backdrop || ep.image || leadImage,
+        title: sorted.length === 1 && !/S\d+E\d+/i.test(ep.title) ? `${ep.title} — ${code}` : ep.title,
+        series_title: cleanTitle,
+        season: sNum,
+        episode: eNum,
+        code,
+        type: 'SERIES',
+        media_type: 'serie',
+        is_series: true,
+      };
+      const arr = seasonMap.get(sNum) || [];
+      arr.push(mappedEp);
+      seasonMap.set(sNum, arr);
+    });
+
+    const seasons: SeriesSeason[] = Array.from(seasonMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([seasonNum, eps]) => ({
+        season: seasonNum,
+        title: `${cleanTitle} — Season ${seasonNum}`,
+        series_code: seriesCode,
+        image: eps.find((e) => Boolean(e.image))?.image || leadImage,
+        vj: eps[0]?.vj || lead.vj,
+        count: eps.length,
+        episodes: eps,
+      }));
+
+    const allEps = seasons.flatMap((s) => s.episodes);
 
     return {
       title: cleanTitle,
       slug,
       series_code: seriesCode,
       series_codes: [seriesCode],
-      season_count: 1,
-      episode_count: mappedEpisodes.length,
-      count: mappedEpisodes.length,
-      image: lead.image,
+      season_count: seasons.length,
+      episode_count: allEps.length,
+      count: allEps.length,
+      image: leadImage,
       vj: lead.vj,
       description: lead.description,
-      seasons: [
-        {
-          season: 1,
-          title: `${cleanTitle} — Season 1`,
-          series_code: seriesCode,
-          image: lead.image,
-          vj: lead.vj,
-          count: mappedEpisodes.length,
-          episodes: mappedEpisodes,
-        },
-      ],
+      seasons,
     };
   }
 );
@@ -3015,44 +3217,53 @@ export const LIVE_CHANNELS: LiveChannel[] = [
   },
 ];
 
+export const SAMPLE_PSYCHOKINESIS =
+  CATALOG_MOVIES.find((m) => m.title === 'Psychokinesis') || CATALOG_MOVIES[2];
+export const SAMPLE_JUST_SAY_IT =
+  CATALOG_MOVIES.find((m) => m.title === 'Just Say It: Merry Hearts Tumbeetu') || CATALOG_MOVIES[0];
+export const SAMPLE_BUTTERFLY =
+  CATALOG_MOVIES.find((m) => m.title === 'Butterfly') || CATALOG_MOVIES[1];
+export const SAMPLE_SACRIFICE =
+  CATALOG_MOVIES.find((m) => m.title === 'Sacrifice' && /nelly/i.test(m.vj)) || CATALOG_MOVIES[0];
+
 export const ENDPOINT_PRESETS: EndpointPreset[] = [
   {
     id: 'preview-enrich',
-    name: '1. Preview Stream Resolver',
+    name: '1. Search By Title & Preview Stream',
     method: 'GET',
-    path: '/api/preview/v2/68033',
+    path: '/search?q=Sacrifice',
     headers: {
       Accept: 'application/json',
     },
     upstreamCall: {
       method: 'GET',
-      target: '/api/preview/v2/68033',
-      body: 'vid=68033&format=mp4',
+      target: '/search?q=Sacrifice',
+      body: 'q=Sacrifice',
     },
     executionFlow: [
       {
         step: 1,
-        title: 'Match URL Pattern',
+        title: 'Match Title Search Query',
         status: 'pass',
-        detail: 'Matched GET /api/preview/v2/68033 -> resolved Psychokinesis (ID 68033).',
+        detail: `Matched GET /search?q=Sacrifice -> returns clean sha- ID (${SAMPLE_SACRIFICE.id}) with stream and download URLs.`,
       },
       {
         step: 2,
         title: 'Metadata & Media Index Lookup',
         status: 'info',
-        detail: 'Fetched catalog record and verified adaptive MP4 stream availability.',
+        detail: 'Matched movies and series across titles, VJs, and genres with poster images attached.',
       },
       {
         step: 3,
-        title: 'Stream URL Normalization',
+        title: 'Stream & Phone Download URLs',
         status: 'route',
-        detail: 'Preserved original poster URL and bound byte-range stream (/stream/68033) to site origin.',
+        detail: `Each result exposes /stream/${SAMPLE_SACRIFICE.id} (player) and /download/${SAMPLE_SACRIFICE.id} (direct phone MP4 download).`,
       },
       {
         step: 4,
         title: 'CORS & Privacy Headers',
         status: 'pass',
-        detail: 'Set Access-Control-Allow-Origin and Referrer-Policy: no-referrer headers.',
+        detail: 'Set Access-Control-Allow-Origin: * and Referrer-Policy: no-referrer headers.',
       },
     ],
     responsePreview: {
@@ -3063,56 +3274,60 @@ export const ENDPOINT_PRESETS: EndpointPreset[] = [
         'access-control-allow-origin': '*',
       },
       body: {
-        preview: {
-          id: 68033,
-          title: 'Psychokinesis',
-          image: `${POSTER_BASE}rR1v2217.jpg`,
-          playingUrl: '/stream/68033',
-          nxt_playing_url: '/stream/68033',
-          streamUrl: '/stream/68033',
-          quality: '1080p HD',
-          duration: '01h 41m',
-          vj: 'Vj Soul',
-        },
+        query: 'Sacrifice',
+        total: 1,
+        movies: [
+          {
+            id: SAMPLE_SACRIFICE.id,
+            title: SAMPLE_SACRIFICE.title,
+            vj: SAMPLE_SACRIFICE.vj,
+            image: SAMPLE_SACRIFICE.image,
+            playingurl: `/stream/${SAMPLE_SACRIFICE.id}`,
+            streamurl: `/stream/${SAMPLE_SACRIFICE.id}`,
+            downloadurl: `/download/${SAMPLE_SACRIFICE.id}`,
+            quality: SAMPLE_SACRIFICE.quality,
+            duration: SAMPLE_SACRIFICE.duration,
+          },
+        ],
       },
-      notes: 'Returns original poster image URL alongside site-hosted stream playback links.',
+      notes: 'Search by any movie title to grab its sha-<digits> ID, poster, streamurl, and direct downloadurl.',
     },
   },
   {
     id: 'chrome-download',
-    name: '2. Direct MP4 Download Stream',
+    name: '2. Direct Phone MP4 Download',
     method: 'GET',
-    path: '/api/dl/68033',
+    path: `/download/${SAMPLE_PSYCHOKINESIS.id}`,
     headers: {},
     upstreamCall: {
       method: 'GET',
-      target: '/api/dl/68033',
-      body: 'vid=68033&disposition=attachment',
+      target: `/download/${SAMPLE_PSYCHOKINESIS.id}`,
+      body: `vid=${SAMPLE_PSYCHOKINESIS.id}&disposition=attachment`,
     },
     executionFlow: [
       {
         step: 1,
-        title: 'Validate Media Identifier',
+        title: 'Validate sha-<digits> Identifier',
         status: 'pass',
-        detail: 'Validated media ID 68033 against the UG SHACKS catalog registry.',
+        detail: `Validated media ID ${SAMPLE_PSYCHOKINESIS.id} against the UG SHACKS catalog registry.`,
       },
       {
         step: 2,
-        title: 'Resolve Private Media Handle',
+        title: 'Resolve Full MP4 Attachment Stream',
         status: 'info',
-        detail: 'Resolved internal media stream without exposing origin storage URLs to clients.',
+        detail: 'Streams raw MP4 binary directly from server with zero HTML interstitial or external redirect.',
       },
       {
         step: 3,
         title: 'Apply Attachment & Privacy Headers',
         status: 'route',
-        detail: 'Set Content-Disposition attachment filename, Accept-Ranges: bytes, and no-referrer.',
+        detail: 'Sets Content-Disposition: attachment; filename="Psychokinesis.mp4", Content-Length, Accept-Ranges: bytes.',
       },
       {
         step: 4,
-        title: 'HTTP 200 / Chunked Binary Stream',
+        title: 'Save Directly To Phone / Browser',
         status: 'pass',
-        detail: 'Streamed MP4 directly from UG SHACKS server with zero external redirects.',
+        detail: 'Phone and desktop browsers immediately download the full MP4 file straight to Downloads.',
       },
     ],
     responsePreview: {
@@ -3125,40 +3340,40 @@ export const ENDPOINT_PRESETS: EndpointPreset[] = [
         'referrer-policy': 'no-referrer',
       },
       body: '',
-      notes: 'Browser downloads the MP4 file directly from the UG SHACKS Movie API server.',
+      notes: `Direct MP4 file download (${`/download/${SAMPLE_PSYCHOKINESIS.id}`}) — triggers instant save-to-phone without opening a video page.`,
     },
   },
   {
     id: 'direct-movie-query',
-    name: '3. Direct Movie JSON Resolver',
+    name: '3. Integrate Movie by sha- ID',
     method: 'GET',
-    path: '/movie/67906',
+    path: `/movie/${SAMPLE_JUST_SAY_IT.id}`,
     headers: {
       Accept: 'application/json',
     },
     upstreamCall: {
       method: 'GET',
-      target: '/movie/67906',
-      body: 'id=67906',
+      target: `/movie/${SAMPLE_JUST_SAY_IT.id}`,
+      body: `id=${SAMPLE_JUST_SAY_IT.id}`,
     },
     executionFlow: [
       {
         step: 1,
-        title: 'Match Clean Movie ID',
+        title: 'Match sha-<digits> Movie ID',
         status: 'pass',
-        detail: 'Matched GET /movie/67906 (also supports /:id shorthand).',
+        detail: `Matched GET /movie/${SAMPLE_JUST_SAY_IT.id} (also supports /${SAMPLE_JUST_SAY_IT.id} shorthand).`,
       },
       {
         step: 2,
         title: 'Hydrate Catalog Metadata',
         status: 'info',
-        detail: 'Joined VJ narrator, duration, file size, poster URL, and self-hosted stream path.',
+        detail: 'Joined VJ narrator, duration, file size, poster URL, stream path, and direct download path.',
       },
       {
         step: 3,
         title: 'Deliver JSON Envelope',
         status: 'pass',
-        detail: 'Returned full movie record with /stream/67906 playback endpoint.',
+        detail: `Returned full movie record with /stream/${SAMPLE_JUST_SAY_IT.id} and /download/${SAMPLE_JUST_SAY_IT.id}.`,
       },
     ],
     responsePreview: {
@@ -3169,43 +3384,44 @@ export const ENDPOINT_PRESETS: EndpointPreset[] = [
         'access-control-allow-origin': '*',
       },
       body: {
-        id: 67906,
-        title: 'Just Say It: Merry Hearts Tumbeetu',
-        vj: 'VJ Junior',
-        size: '893.34 MB',
-        duration: '01h 28m',
-        image: `${POSTER_BASE}ZOZC7894.jpg`,
-        playingurl: '/stream/67906',
-        streamurl: '/stream/67906',
+        id: SAMPLE_JUST_SAY_IT.id,
+        title: SAMPLE_JUST_SAY_IT.title,
+        vj: SAMPLE_JUST_SAY_IT.vj,
+        size: SAMPLE_JUST_SAY_IT.size,
+        duration: SAMPLE_JUST_SAY_IT.duration,
+        image: SAMPLE_JUST_SAY_IT.image,
+        playingurl: `/stream/${SAMPLE_JUST_SAY_IT.id}`,
+        streamurl: `/stream/${SAMPLE_JUST_SAY_IT.id}`,
+        downloadurl: `/download/${SAMPLE_JUST_SAY_IT.id}`,
       },
-      notes: 'Clean REST endpoint ready for web players, mobile clients, or CLI tools.',
+      notes: 'Integrate any movie sha-<digits> ID into your site, app, or Android/iOS downloader.',
     },
   },
   {
     id: 'series-resolver',
     name: '4. Series & Episodes Graph',
     method: 'GET',
-    path: '/series/68025',
+    path: `/series/${SAMPLE_BUTTERFLY.id}`,
     headers: {
       Accept: 'application/json',
     },
     upstreamCall: {
       method: 'GET',
-      target: '/series/68025',
-      body: 'lookup=68025|12639|butterfly',
+      target: `/series/${SAMPLE_BUTTERFLY.id}`,
+      body: `lookup=${SAMPLE_BUTTERFLY.id}|${SAMPLE_BUTTERFLY.series_code}|butterfly`,
     },
     executionFlow: [
       {
         step: 1,
         title: 'Multi-Key Series Lookup',
         status: 'pass',
-        detail: 'Accepts episode ID (68025), series_code (12639), or slug (butterfly).',
+        detail: `Accepts episode ID (${SAMPLE_BUTTERFLY.id}), series_code (${SAMPLE_BUTTERFLY.series_code}), or slug (butterfly).`,
       },
       {
         step: 2,
         title: 'Group Seasons & Episodes',
         status: 'info',
-        detail: 'Aggregated seasons and episodes with per-episode /stream/:id links.',
+        detail: 'Aggregated seasons and episodes with per-episode /stream/:id and /download/:id links.',
       },
       {
         step: 3,
@@ -3223,11 +3439,11 @@ export const ENDPOINT_PRESETS: EndpointPreset[] = [
       body: {
         title: 'Butterfly',
         slug: 'butterfly',
-        series_code: '12639',
+        series_code: SAMPLE_BUTTERFLY.series_code,
         season_count: 1,
         episode_count: 1,
       },
-      notes: 'Enables instant season/episode drawers from any series card in the catalog.',
+      notes: 'Enables instant season/episode drawers and per-episode downloads from any series card.',
     },
   },
 ];
@@ -3236,55 +3452,67 @@ export const WORKER_CODE_DATA: WorkerCodePayload = {
   features: [
     {
       id: 'dashboard-feed',
-      title: 'Catalog Dashboard Endpoint',
+      title: 'Catalog Dashboard Feed',
       pattern: 'GET /dashboard',
-      purpose: 'Returns all 13 categorized shelf counts and full catalog of titled movies & series for instant homepage hydration.',
+      purpose: 'Returns categorized shelf counts and full catalog of sha-<digits> titled movies & series for instant homepage hydration.',
       behavior: [
-        'Serves 13 category sections and full catalog of real titled movies and series with VJ metadata',
-        'Rewrites all playingurl & streamurl fields to your site origin (/stream/:id)',
+        'Serves 13 category sections and full catalog with sha-<digits> movie & series IDs',
+        'Exposes /stream/sha-... (player) and /download/sha-... (direct phone MP4 download)',
         'Sanitizes section labels and hides third-party storage domains and credentials',
       ],
       keyFunctions: ['handleDashboard', 'toPublicMediaItem'],
     },
     {
       id: 'live-search',
-      title: 'Unified Movie & Series Search',
-      pattern: 'GET /search?q=<query>',
-      purpose: 'Queries across all movie titles, descriptions, VJ narrators, genres, and grouped series.',
+      title: 'Search Movies by Title',
+      pattern: 'GET /search?q=<title>',
+      purpose: 'Searches across all movie titles, VJ narrators, genres, descriptions, and sha-<digits> IDs.',
       behavior: [
-        'Matches movies and TV series episodes case-insensitively',
+        'Case-insensitive search by title (e.g. /search?q=Sacrifice) returns movies[], series[], and items[]',
+        'Each item returns its unique sha-<digits> id, poster image, streamurl, and downloadurl',
         'Groups matching episodes by series_code and season number',
-        'Returns items[], movies[], and series[] collections with site-hosted links',
       ],
       keyFunctions: ['handleSearch', 'toPublicSeries'],
     },
     {
       id: 'direct-movie',
-      title: 'Direct Movie JSON & Play Stream',
+      title: 'Integrate Movie ID & Stream',
       pattern: 'GET /movie/:vid, /:vid, /movie/:vid/play',
-      purpose: 'Resolves single movie or episode metadata as JSON or auto-plays/streams MP4 directly from your site.',
+      purpose: 'Resolves single movie metadata by sha-<digits> ID as JSON or opens the full-screen browser video stream.',
       behavior: [
-        'Accepts numeric media IDs via /movie/:vid or /:vid across every item in the catalog',
-        'Returns complete JSON metadata with /stream/:vid playback routes',
-        '/movie/:vid/play and /api/dl/:vid stream or chunk-download MP4 bytes with no-referrer headers',
+        `Accepts sha-<digits> IDs via /movie/${SAMPLE_PSYCHOKINESIS.id} or /${SAMPLE_PSYCHOKINESIS.id}`,
+        'Returns full movie metadata with /stream/:vid and /download/:vid links',
+        'Includes /api/dl/:vid download card (Download-only button) alongside /stream/:vid',
       ],
       keyFunctions: ['handleDirectMovieQuery', 'proxyVideoStream'],
+    },
+    {
+      id: 'direct-download',
+      title: 'Direct-to-Phone MP4 Download',
+      pattern: 'GET /download/:vid, /dl/:vid',
+      purpose: 'Downloads the full MP4 directly to phones or desktop browsers with Content-Disposition: attachment.',
+      behavior: [
+        'Streams binary MP4 directly with zero HTML landing page and zero external redirects',
+        'Sets Content-Disposition: attachment; filename="<Title>.mp4" and Content-Length',
+        'Supports full file streaming plus Range resumes without 4 MB size caps',
+      ],
+      keyFunctions: ['proxyDirectDownload', 'findLocalMediaById'],
     },
     {
       id: 'series-graph',
       title: 'Series Seasons & Episode Resolver',
       pattern: 'GET /series/:id',
-      purpose: 'Resolves seasons and episodes from an episode ID, series_code, or URL slug.',
+      purpose: 'Resolves seasons and episodes from an episode sha- ID, series_code, or URL slug.',
       behavior: [
-        'Resolves episode IDs (e.g. 68025 or 17029) back to parent series (Butterfly / Sex/Life 1)',
+        `Resolves episode IDs (e.g. ${SAMPLE_BUTTERFLY.id}) back to parent series (Butterfly)`,
         'Returns nested seasons[] alongside a flattened episodes[] list',
-        'Attaches ready-to-play /stream/:id routes for every episode',
+        'Attaches ready-to-play /stream/:id and /download/:id routes for every episode',
       ],
       keyFunctions: ['handleSeriesLookup', 'toPublicSeries'],
     },
     {
       id: 'stream-proxy',
-      title: 'Byte-Range Media & Image Gateway',
+      title: 'Byte-Range Stream & Artwork Proxy',
       pattern: 'GET /stream/:vid, /img/:kind/:key',
       purpose: 'Streams MP4 video (HTTP 206) and poster artwork cleanly without exposing upstream credentials.',
       behavior: [
@@ -3296,14 +3524,15 @@ export const WORKER_CODE_DATA: WorkerCodePayload = {
     },
   ],
   workerSource: `// UG SHACKS Movie API — Edge Router Template (ES Module)
+// Supports sha-<digits> IDs: /search?q=title, /movie/sha-..., /stream/sha-..., /download/sha-...
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const corsHeaders = {
       'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || '*',
       'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-      'Access-Control-Allow-Headers': 'Range, Content-Type, Accept, Authorization',
-      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+      'Access-Control-Allow-Headers': 'Range, If-Range, Content-Type, Accept, Authorization',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Disposition',
       'Referrer-Policy': 'no-referrer',
     };
 
@@ -3324,6 +3553,9 @@ export default {
     if (request.headers.has('Range')) {
       reqHeaders.set('Range', request.headers.get('Range'));
     }
+    if (request.headers.has('If-Range')) {
+      reqHeaders.set('If-Range', request.headers.get('If-Range'));
+    }
     if (request.headers.has('Accept')) {
       reqHeaders.set('Accept', request.headers.get('Accept'));
     }
@@ -3334,6 +3566,7 @@ export default {
     const res = await fetch(target.toString(), {
       method: request.method,
       headers: reqHeaders,
+      redirect: 'follow',
     });
 
     const outHeaders = new Headers();
@@ -3402,7 +3635,7 @@ export const AUDIT_REPORT: AuditReport = {
       cwe: 'CWE-639: Authorization Through User-Controlled Key',
       status: 'ENFORCED',
       description:
-        'Validates requested media identifiers against registered catalog entries before streaming binary media bytes.',
+        'Validates requested sha-<digits> media identifiers against registered catalog entries before streaming binary media bytes.',
       impact:
         'Prevents arbitrary SSRF, path traversal, or unauthorized access to unregistered internal resources.',
       remediation:
@@ -3454,7 +3687,7 @@ export const AUDIT_REPORT: AuditReport = {
 };
 
 export function findAllMediaItems(): MediaItem[] {
-  const map = new Map<number, MediaItem>();
+  const map = new Map<string, MediaItem>();
   for (const item of CATALOG_MOVIES) {
     map.set(item.id, item);
   }

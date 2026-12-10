@@ -81,7 +81,7 @@ export function ChannelsView({
                       type="button"
                       onClick={() =>
                         onWatchChannel({
-                          id: Number(activeChannel.id.replace(/\D/g, '')) || 1,
+                          id: activeChannel.id,
                           title: `${activeChannel.name} — ${activeChannel.currentShow}`,
                           vj: activeChannel.vj,
                           category_id: 'live',

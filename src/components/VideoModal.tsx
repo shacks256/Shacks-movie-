@@ -171,9 +171,9 @@ export function VideoModal({ item, onClose }: VideoModalProps) {
 
             <div className="flex items-center gap-2">
               <a
-                href={`/api/dl/${mediaKey}`}
-                target="_blank"
-                rel="noreferrer"
+                href={item.downloadurl || `/download/${mediaKey}`}
+                download
+                title="Download MP4 directly to your device"
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5 text-cyan-400" />

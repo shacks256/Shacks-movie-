@@ -1,5 +1,5 @@
 export interface MediaItem {
-  id: number;
+  id: string;
   title: string;
   vj: string;
   category_id: string;
@@ -10,6 +10,7 @@ export interface MediaItem {
   backdrop?: string;
   playingurl: string;
   streamurl: string;
+  downloadurl?: string;
   description: string;
   type: 'MOVIE' | 'SERIES';
   media_type: 'movie' | 'serie';

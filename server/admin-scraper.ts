@@ -2,9 +2,10 @@ import dns from 'dns/promises';
 import net from 'net';
 import type { MediaItem } from '../src/types.ts';
 import { getEffectiveCatalogMovies, isValidHttpUrl } from './admin-store.ts';
+import { resolveShaIdOrLegacy } from './data.ts';
 
 export interface ScrapedCandidate {
-  id: number;
+  id: string;
   title: string;
   vj: string;
   category_id: string;
@@ -106,10 +107,10 @@ export async function assertSafePublicTarget(rawUrl: string): Promise<URL> {
 }
 
 function buildDedupeLookups(existing: MediaItem[]) {
-  const idSet = new Set<number>();
+  const idSet = new Set<string>();
   const sigSet = new Set<string>();
   for (const item of existing) {
-    idSet.add(item.id);
+    idSet.add(item.id.toLowerCase());
     const sig = `${item.title.trim().toLowerCase()}|${(item.vj || '').trim().toLowerCase()}`;
     sigSet.add(sig);
   }
@@ -118,29 +119,30 @@ function buildDedupeLookups(existing: MediaItem[]) {
 
 function annotateDuplicates(candidates: Omit<ScrapedCandidate, 'duplicate' | 'duplicateReason'>[]): ScrapedCandidate[] {
   const { idSet, sigSet } = buildDedupeLookups(getEffectiveCatalogMovies());
-  const batchIds = new Set<number>();
+  const batchIds = new Set<string>();
   const batchSigs = new Set<string>();
 
   return candidates.map((item) => {
     const sig = `${item.title.trim().toLowerCase()}|${item.vj.trim().toLowerCase()}`;
+    const canonicalId = item.id ? resolveShaIdOrLegacy(item.id).toLowerCase() : '';
     let duplicate = false;
     let duplicateReason: string | undefined;
 
-    if (item.id > 0 && idSet.has(item.id)) {
+    if (canonicalId && idSet.has(canonicalId)) {
       duplicate = true;
-      duplicateReason = `ID ${item.id} already exists in catalog`;
+      duplicateReason = `ID ${canonicalId} already exists in catalog`;
     } else if (sigSet.has(sig)) {
       duplicate = true;
       duplicateReason = `"${item.title}" (${item.vj}) already exists in catalog`;
-    } else if (item.id > 0 && batchIds.has(item.id)) {
+    } else if (canonicalId && batchIds.has(canonicalId)) {
       duplicate = true;
-      duplicateReason = `Duplicate ID ${item.id} in import batch`;
+      duplicateReason = `Duplicate ID ${canonicalId} in import batch`;
     } else if (batchSigs.has(sig)) {
       duplicate = true;
       duplicateReason = `Duplicate title + VJ in batch`;
     }
 
-    if (item.id > 0) batchIds.add(item.id);
+    if (canonicalId) batchIds.add(canonicalId);
     batchSigs.add(sig);
 
     return {
@@ -159,7 +161,7 @@ function extractMediaFromRecord(
     rec.title || rec.name || rec.movie_title || rec.series_title || rec.label;
   if (typeof titleRaw !== 'string' || !titleRaw.trim()) return null;
 
-  const rawId = Number(rec.id || rec.movie_id || rec.vid || 0);
+  const rawIdVal = String(rec.id || rec.movie_id || rec.vid || '').trim();
   const rawImg = String(rec.image || rec.poster || rec.thumbnail || rec.backdrop || '').trim();
   const rawPlay = String(
     rec.playingurl || rec.playingUrl || rec.video_url || rec.stream_url || rec.url || ''
@@ -187,7 +189,7 @@ function extractMediaFromRecord(
     String(rec.media_type || '').toLowerCase() === 'serie';
 
   return {
-    id: Number.isFinite(rawId) && rawId > 0 ? rawId : 0,
+    id: rawIdVal && rawIdVal !== '0' ? rawIdVal : '',
     title: titleRaw.trim(),
     vj: String(rec.vj || rec.narrator || 'VJ Junior').trim() || 'VJ Junior',
     category_id: String(rec.category_id || (isSeries ? '5' : '1')).trim(),
@@ -201,7 +203,7 @@ function extractMediaFromRecord(
     description: String(rec.description || rec.overview || rec.synopsis || '').trim(),
     type: isSeries ? 'SERIES' : 'MOVIE',
     is_series: isSeries,
-    series_code: String(rec.series_code || (rawId > 0 ? rawId : '')).trim(),
+    series_code: String(rec.series_code || (rawIdVal && rawIdVal !== '0' ? rawIdVal : '')).trim(),
     quality: String(rec.quality || '1080p HD').trim(),
   };
 }
@@ -322,7 +324,7 @@ function extractCandidatesFromHtml(html: string, pageUrl: URL): ScrapedCandidate
 
           if (typeof entry.name === 'string' && entry.name.trim()) {
             collected.push({
-              id: 0,
+              id: '',
               title: decodeBasicHtmlEntities(entry.name),
               vj: 'VJ Junior',
               category_id: isSeries ? '5' : '1',
@@ -401,7 +403,7 @@ function extractCandidatesFromHtml(html: string, pageUrl: URL): ScrapedCandidate
           .replace(/[._-]+/g, ' ')
           .trim();
         collected.push({
-          id: 0,
+          id: '',
           title: cleanFileTitle || `${ogTitle || pageUrl.hostname} #${idx + 1}`,
           vj: 'VJ Junior',
           category_id: '1',
@@ -421,7 +423,7 @@ function extractCandidatesFromHtml(html: string, pageUrl: URL): ScrapedCandidate
       });
     } else {
       collected.push({
-        id: 0,
+        id: '',
         title: ogTitle || pageUrl.hostname,
         vj: 'VJ Junior',
         category_id: '1',

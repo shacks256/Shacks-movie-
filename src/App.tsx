@@ -33,6 +33,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('catalog');
 
   const [movies, setMovies] = useState<MediaItem[]>([]);
+  const [totalCatalog, setTotalCatalog] = useState<number>(0);
   const [loadingDashboard, setLoadingDashboard] = useState(true);
   const [dashboardError, setDashboardError] = useState<string | null>(null);
 
@@ -59,7 +60,7 @@ export default function App() {
 
   const [playingItem, setPlayingItem] = useState<MediaItem | null>(null);
 
-  const [testPath, setTestPath] = useState('/search?q=butterfly');
+  const [testPath, setTestPath] = useState('/search?q=Sacrifice');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<LiveTestResponse | null>(null);
 
@@ -74,12 +75,15 @@ export default function App() {
       const payload = await res.json();
       const normalized: MediaItem[] = (payload.movies || []).map((m: MediaItem) => ({
         ...m,
+        id: String(m.id),
         playingurl: normalizeMediaUrl(m.playingurl),
+        downloadurl: m.downloadurl || `/download/${m.id}`,
       }));
       setMovies(normalized);
+      setTotalCatalog(Number(payload.total_catalog || payload.unique_movies || normalized.length));
 
       const actionPlaceholders = normalized
-        .filter((m) => /action/i.test(m.category_name || '') && /^Media #\d+$/i.test(m.title))
+        .filter((m) => /action/i.test(m.category_name || '') && /^Media #(?:sha-)?\d+$/i.test(m.title))
         .slice(0, 8);
 
       if (actionPlaceholders.length > 0) {
@@ -93,23 +97,25 @@ export default function App() {
             return { stubId: stub.id, detail };
           })
         ).then((results) => {
-          const enrichedById = new Map<number, MediaItem>();
+          const enrichedById = new Map<string, MediaItem>();
           results.forEach((r) => {
             if (r.status === 'fulfilled' && r.value?.detail) {
-              enrichedById.set(r.value.stubId, r.value.detail);
+              enrichedById.set(String(r.value.stubId), r.value.detail);
             }
           });
           if (enrichedById.size === 0) return;
           setMovies((prev) =>
             prev.map((item) => {
-              const detail = enrichedById.get(item.id);
+              const detail = enrichedById.get(String(item.id));
               if (!detail) return item;
               return {
                 ...item,
                 ...detail,
+                id: String(detail.id || item.id),
                 category_name: item.category_name || detail.category_name,
                 playingurl: normalizeMediaUrl(detail.playingurl || item.playingurl),
                 streamurl: detail.streamurl || item.streamurl,
+                downloadurl: detail.downloadurl || item.downloadurl,
               };
             })
           );
@@ -255,7 +261,7 @@ export default function App() {
             ? `${baseTitle} (${raw.code})`
             : baseTitle;
         collected.push({
-          id: Number(raw.id) || 0,
+          id: String(raw.id || key),
           title: formattedTitle,
           vj: raw.vj && raw.vj.trim() ? raw.vj.trim() : 'VJ Junior',
           category_id: raw.category_id || '1',
@@ -267,6 +273,7 @@ export default function App() {
           backdrop: raw.backdrop || raw.image || '',
           playingurl: normalizeMediaUrl(raw.playingurl),
           streamurl: raw.streamurl || `/stream/${key}`,
+          downloadurl: raw.downloadurl || `/download/${key}`,
           description: raw.description || '',
           type: raw.type === 'SERIES' ? 'SERIES' : 'MOVIE',
           media_type: raw.type === 'SERIES' ? 'serie' : 'movie',
@@ -348,6 +355,7 @@ export default function App() {
           category_name: ep.category_name || 'TV Series Episode',
           playingurl: normalizeMediaUrl(ep.playingurl),
           streamurl: ep.streamurl || `/stream/${ep.id}`,
+          downloadurl: ep.downloadurl || `/download/${ep.id}`,
         }));
         setSeriesEpisodes(eps.length > 0 ? eps : [item]);
       } else {
@@ -369,8 +377,10 @@ export default function App() {
           setPlayingItem({
             ...item,
             ...detail,
+            id: String(detail.id || item.id),
             playingurl: normalizeMediaUrl(detail.playingurl),
             streamurl: detail.streamurl || `/stream/${item.id}`,
+            downloadurl: detail.downloadurl || item.downloadurl || `/download/${item.id}`,
           });
           return;
         }
@@ -380,8 +390,10 @@ export default function App() {
     }
     setPlayingItem({
       ...item,
+      id: String(item.id),
       playingurl: normalizeMediaUrl(item.playingurl),
       streamurl: item.streamurl || `/stream/${item.id}`,
+      downloadurl: item.downloadurl || `/download/${item.id}`,
     });
   };
 
@@ -390,12 +402,25 @@ export default function App() {
     setTestResult(null);
     try {
       const start = performance.now();
-      const res = await fetch(path, { headers: { Accept: 'application/json' } });
+      const isBinaryMediaRoute = /^\/(?:download|dl|stream)\//i.test(path.trim());
+      const res = await fetch(path, {
+        method: isBinaryMediaRoute ? 'HEAD' : 'GET',
+        headers: { Accept: isBinaryMediaRoute ? '*/*' : 'application/json' },
+      });
       const elapsed = Math.round(performance.now() - start);
       const contentType = res.headers.get('content-type') || '';
-      const payload = contentType.includes('application/json')
-        ? await res.json()
-        : await res.text();
+      const payload = isBinaryMediaRoute || contentType.startsWith('video/')
+        ? {
+            endpoint: path,
+            method: isBinaryMediaRoute ? 'HEAD' : 'GET',
+            contentType,
+            contentLength: res.headers.get('content-length'),
+            contentDisposition: res.headers.get('content-disposition'),
+            acceptRanges: res.headers.get('accept-ranges'),
+          }
+        : contentType.includes('application/json')
+          ? await res.json()
+          : await res.text();
       setTestResult({
         status: res.status,
         statusText: res.statusText,
@@ -512,6 +537,7 @@ export default function App() {
         {activeTab === 'catalog' && (
           <CatalogView
             movies={movies}
+            totalCatalog={totalCatalog}
             searchResults={searchResults}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
@@ -548,6 +574,8 @@ export default function App() {
             presets={presets}
             activePreset={activePreset}
             workerFeatures={workerFeatures}
+            sampleMovieId={movies.find((m) => !m.is_series)?.id || movies[0]?.id}
+            sampleSeriesId={movies.find((m) => m.is_series)?.id || movies[0]?.id}
             testPath={testPath}
             testing={testing}
             testResult={testResult}
@@ -571,23 +599,32 @@ export default function App() {
       <footer className="mt-auto border-t border-slate-800 bg-slate-950 py-6 px-4 lg:px-8 text-xs text-slate-400">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="font-medium text-slate-300">
-            UG SHACKS Movie API · Streaming Portal & Edge Proxy Hub
+            UG SHACKS Movie API · Streaming Portal &amp; Edge Proxy Hub
           </div>
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
             <a href="/dashboard" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               GET /dashboard
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/search?q=butterfly" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
+            <a href="/search?q=Sacrifice" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               GET /search?q=
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/movie/68033" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
-              GET /movie/:id
+            <a
+              href={`/movie/${movies.find((m) => !m.is_series)?.id || movies[0]?.id || 'sha-10000'}`}
+              target="_blank"
+              rel="noreferrer"
+              className="hover:text-white transition-colors"
+            >
+              GET /movie/sha-id
             </a>
             <span aria-hidden="true">·</span>
-            <a href="/series/68025" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
-              GET /series/:id
+            <a
+              href={`/download/${movies.find((m) => !m.is_series)?.id || movies[0]?.id || 'sha-10000'}`}
+              download
+              className="hover:text-white transition-colors"
+            >
+              GET /download/sha-id
             </a>
             <span aria-hidden="true">·</span>
             <a href="/api/channels" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">

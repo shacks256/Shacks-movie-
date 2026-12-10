@@ -6,6 +6,8 @@ interface ProxyLabViewProps {
   presets: EndpointPreset[];
   activePreset: EndpointPreset | null;
   workerFeatures: WorkerFeature[];
+  sampleMovieId?: string;
+  sampleSeriesId?: string;
   testPath: string;
   testing: boolean;
   testResult: LiveTestResponse | null;
@@ -16,20 +18,11 @@ interface ProxyLabViewProps {
 
 type CodeLang = 'curl' | 'fetch' | 'react' | 'html' | 'python';
 
-const SAMPLE_ENDPOINTS = [
-  { label: 'Catalog Feed', path: '/dashboard' },
-  { label: 'Search Butterfly', path: '/search?q=butterfly' },
-  { label: 'Movie JSON', path: '/movie/68033' },
-  { label: 'Series Graph', path: '/series/68025' },
-  { label: 'Live Channels', path: '/api/channels' },
-  { label: 'Preview Enrich', path: '/api/preview/v2/68033' },
-];
-
 const CODE_TABS: Array<{ id: CodeLang; label: string }> = [
   { id: 'curl', label: 'cURL' },
   { id: 'fetch', label: 'JavaScript' },
   { id: 'react', label: 'React' },
-  { id: 'html', label: 'HTML5 Video' },
+  { id: 'html', label: 'HTML5 Video & Download' },
   { id: 'python', label: 'Python' },
 ];
 
@@ -37,6 +30,8 @@ export function ProxyLabView({
   presets,
   activePreset,
   workerFeatures,
+  sampleMovieId,
+  sampleSeriesId,
   testPath,
   testing,
   testResult,
@@ -49,6 +44,34 @@ export function ProxyLabView({
   const copyTimerRef = useRef<number | null>(null);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const resolvedMovieId = useMemo(() => {
+    if (sampleMovieId) return sampleMovieId;
+    for (const p of presets) {
+      const match = /\/(?:movie|download|stream)\/(sha-\d+)/i.exec(p.path);
+      if (match) return match[1];
+    }
+    return 'sha-10000';
+  }, [sampleMovieId, presets]);
+
+  const resolvedSeriesId = useMemo(() => {
+    if (sampleSeriesId) return sampleSeriesId;
+    const seriesPreset = presets.find((p) => p.id === 'series-resolver');
+    const match = seriesPreset ? /\/series\/(sha-\d+)/i.exec(seriesPreset.path) : null;
+    return match ? match[1] : resolvedMovieId;
+  }, [sampleSeriesId, presets, resolvedMovieId]);
+
+  const sampleEndpoints = useMemo(
+    () => [
+      { label: 'Catalog Feed', path: '/dashboard' },
+      { label: 'Search By Title', path: '/search?q=Sacrifice' },
+      { label: 'Integrate Movie ID', path: `/movie/${resolvedMovieId}` },
+      { label: 'Series Graph', path: `/series/${resolvedSeriesId}` },
+      { label: 'Direct Phone Download', path: `/download/${resolvedMovieId}` },
+      { label: 'Preview Enrich', path: `/api/preview/v2/${resolvedMovieId}` },
+    ],
+    [resolvedMovieId, resolvedSeriesId]
+  );
 
   const toFullUrl = (pathOrUrl: string) => {
     const trimmed = pathOrUrl.trim();
@@ -88,39 +111,46 @@ export function ProxyLabView({
 
   const sampleCode = useMemo(() => {
     const targetUrl = activeFullUrl;
-    const streamSampleUrl = `${origin}/stream/68033`;
-    const movieSampleUrl = `${origin}/movie/68033`;
+    const streamSampleUrl = `${origin}/stream/${resolvedMovieId}`;
+    const downloadSampleUrl = `${origin}/download/${resolvedMovieId}`;
+    const movieSampleUrl = `${origin}/movie/${resolvedMovieId}`;
 
     switch (codeLang) {
       case 'curl':
-        return `# Fetch JSON from UG SHACKS Movie API
-curl -s "${targetUrl}" \\
-  -H "Accept: application/json"
+        return `# 1. Search by movie title (returns sha-<digits> IDs, streamurl, downloadurl)
+curl -s "${origin}/search?q=Sacrifice" -H "Accept: application/json"
 
-# Stream MP4 byte-range directly from your site endpoint
-curl -i "${streamSampleUrl}" \\
-  -H "Range: bytes=0-1048575"`;
+# 2. Fetch or test active endpoint
+curl -s "${targetUrl}" -H "Accept: application/json"
+
+# 3. Direct-to-phone MP4 download (Content-Disposition: attachment)
+curl -OJ "${downloadSampleUrl}"
+
+# 4. Stream MP4 byte-range for players
+curl -i "${streamSampleUrl}" -H "Range: bytes=0-1048575"`;
 
       case 'fetch':
-        return `// Fetch catalog or movie metadata in any browser or Node.js app
+        return `// 1. Search by title or fetch any UG SHACKS endpoint
 const response = await fetch("${targetUrl}", {
   headers: { Accept: "application/json" },
 });
 const data = await response.json();
 
-// Original poster URL + site-hosted video stream
+// Every movie uses a clean sha-<digits> ID and exposes streamurl + downloadurl
 console.log("Items:", data.movies || data.episodes || data);
 
-// Example single movie lookup
+// 2. Integrate a single movie by its sha- ID
 const movieRes = await fetch("${movieSampleUrl}");
 const movie = await movieRes.json();
-// movie.image -> real poster URL
-// movie.playingurl -> ${streamSampleUrl}`;
+// movie.id          -> "${resolvedMovieId}"
+// movie.image       -> poster URL
+// movie.streamurl   -> "${streamSampleUrl}"
+// movie.downloadurl -> "${downloadSampleUrl}"`;
 
       case 'react':
         return `import { useEffect, useState } from "react";
 
-export function MovieCard({ id = 68033 }: { id?: number }) {
+export function MovieCard({ id = "${resolvedMovieId}" }: { id?: string }) {
   const [movie, setMovie] = useState<any>(null);
 
   useEffect(() => {
@@ -135,13 +165,14 @@ export function MovieCard({ id = 68033 }: { id?: number }) {
     <div>
       <img src={movie.image} alt={movie.title} referrerPolicy="no-referrer" />
       <h3>{movie.title}</h3>
-      <video controls playsInline poster={movie.image} src={movie.playingurl} />
+      <video controls playsInline poster={movie.image} src={movie.streamurl} />
+      <a href={movie.downloadurl} download>Download MP4 to Phone</a>
     </div>
   );
 }`;
 
       case 'html':
-        return `<!-- Embed UG SHACKS Movie API poster + MP4 stream in any webpage -->
+        return `<!-- Embed UG SHACKS MP4 stream + instant phone download link -->
 <div class="ug-movie-player">
   <video
     controls
@@ -150,24 +181,28 @@ export function MovieCard({ id = 68033 }: { id?: number }) {
     src="${streamSampleUrl}"
     width="100%"
   ></video>
+  <a href="${downloadSampleUrl}" download>Download MP4 Directly</a>
 </div>
 
 <script>
-  fetch("${targetUrl}")
+  fetch("${origin}/search?q=Sacrifice")
     .then((r) => r.json())
-    .then((payload) => console.log("Loaded UG SHACKS API:", payload));
+    .then((payload) => console.log("Matched sha- movies:", payload.movies));
 </script>`;
 
       case 'python':
         return `import requests
 
-url = "${targetUrl}"
-res = requests.get(url, headers={"Accept": "application/json"}, timeout=15)
+# Search by title or fetch movie by sha- ID
+res = requests.get("${targetUrl}", headers={"Accept": "application/json"}, timeout=15)
 res.raise_for_status()
 data = res.json()
-print(data)`;
+print(data)
+
+# Direct MP4 binary download (${downloadSampleUrl})
+# r = requests.get("${downloadSampleUrl}", stream=True)`;
     }
-  }, [activeFullUrl, codeLang, origin]);
+  }, [activeFullUrl, codeLang, origin, resolvedMovieId]);
 
   const presetBodyString = useMemo(() => {
     if (!activePreset) return '';
@@ -186,7 +221,7 @@ print(data)`;
             <span>API Proxy Lab</span>
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Test live UG SHACKS Movie API routes, copy ready-to-use GET URLs, and grab integration code snippets.
+            Search by title, integrate <code className="font-mono text-rose-300">sha-&lt;digits&gt;</code> movie IDs, stream video, and trigger direct MP4 downloads.
           </p>
         </div>
 
@@ -207,7 +242,7 @@ print(data)`;
             <Server className="w-3.5 h-3.5" />
             <span>Live Endpoint Tester &amp; GET Links</span>
           </span>
-          <span className="font-mono text-slate-400">CORS Enabled · Cross-Origin Ready</span>
+          <span className="font-mono text-slate-400">CORS Enabled · Direct /download/sha- MP4</span>
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
@@ -224,7 +259,7 @@ print(data)`;
                 if (e.key === 'Enter') onRunTest(testPath);
               }}
               className="w-full bg-transparent focus:outline-none text-slate-100 font-mono min-w-0"
-              placeholder="/search?q=butterfly or /movie/68033 or /dashboard"
+              placeholder={`/search?q=Sacrifice or /movie/${resolvedMovieId} or /download/${resolvedMovieId}`}
             />
             <button
               type="button"
@@ -253,7 +288,7 @@ print(data)`;
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {SAMPLE_ENDPOINTS.map((sample) => {
+          {sampleEndpoints.map((sample) => {
             const fullSampleUrl = toFullUrl(sample.path);
             const isSelected = toRelativePath(testPath) === sample.path;
             const key = `sample-${sample.path}`;
