@@ -120,6 +120,27 @@ function normalizeStore(raw: Partial<AdminStoreData> | null | undefined): AdminS
   };
 }
 
+/**
+ * Optional persistence backend. When set (on Netlify, where the filesystem is
+ * read-only), the admin store is loaded from and saved to it instead of the
+ * local admin-store.json file.
+ */
+export interface AdminStorePersistence {
+  load(): Promise<unknown>;
+  save(data: AdminStoreData): void;
+}
+
+let persistence: AdminStorePersistence | null = null;
+
+export async function useAdminStorePersistence(backend: AdminStorePersistence): Promise<void> {
+  persistence = backend;
+  const raw = await backend.load();
+  memoryCache = normalizeStore(
+    raw && typeof raw === 'object' ? (raw as Partial<AdminStoreData>) : DEFAULT_STORE
+  );
+  invalidateCatalogCache();
+}
+
 export function readAdminStore(): AdminStoreData {
   if (memoryCache) return memoryCache;
   try {
@@ -139,6 +160,10 @@ export function writeAdminStore(next: AdminStoreData): AdminStoreData {
   const normalized = normalizeStore(next);
   memoryCache = normalized;
   invalidateCatalogCache();
+  if (persistence) {
+    persistence.save(normalized);
+    return normalized;
+  }
   const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, STORE_PATH);
